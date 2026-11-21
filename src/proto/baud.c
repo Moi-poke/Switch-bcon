@@ -51,3 +51,18 @@ bool baud_lock_feed(baud_lock_t *l, bool frame_ok)
     }
     return l->n >= 2u;
 }
+
+bool baud_change_request(baudx_t *change, uint8_t actual, uint8_t requested,
+                         uint32_t now_ms)
+{
+    if (change->phase != BAUDX_IDLE || !baud_idx_valid(actual) ||
+        !baud_idx_valid(requested) || requested == actual) {
+        return false;
+    }
+    change->cur = actual;
+    change->prev = actual;
+    change->target = requested;
+    change->at = now_ms + BAUDX_GUARD_MS;
+    change->phase = BAUDX_ARMED;
+    return true;
+}

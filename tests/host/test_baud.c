@@ -78,6 +78,35 @@ int main(void) {
         CHECK(baud_lock_feed(&l, true), "2nd consecutive: locked");
     }
 
+    printf("[4] BAUD_SET uses actual post-hunt rate, not boot-time rate\n");
+    {
+        baudx_t change = {0};
+        change.cur = 3u; // 起動時は1M、探索後は実際には115200。
+        CHECK(baud_change_request(&change, 0u, 3u, 50u),
+              "115200 -> 1M is accepted despite stale boot-time cur=1M");
+        CHECK(change.phase == BAUDX_ARMED && change.prev == 0u &&
+              change.target == 3u && change.cur == 0u,
+              "rollback rate is the actual 115200, not stale 1M");
+        CHECK(change.at == 50u + BAUDX_GUARD_MS, "ACK guard is preserved");
+        CHECK(!baud_change_request(&change, 0u, 1u, 60u) &&
+              change.target == 3u,
+              "in-flight change cannot be replaced");
+    }
+    {
+        baudx_t change = {0};
+        change.cur = 0u; // 起動時115200から探索で1Mになった逆方向。
+        CHECK(!baud_change_request(&change, 3u, 3u, 0u) &&
+              change.phase == BAUDX_IDLE, "same actual rate does not rearm");
+        CHECK(baud_change_request(&change, 3u, 0u, 0u) &&
+              change.prev == 3u && change.target == 0u,
+              "1M -> 115200 also uses actual rate");
+    }
+    {
+        baudx_t change = {0};
+        CHECK(!baud_change_request(&change, 0u, 5u, 0u) &&
+              change.phase == BAUDX_IDLE, "invalid target cannot arm change");
+    }
+
     if (fails == 0) printf("baud: ALL PASS\n");
     else printf("baud: %d FAILURES\n", fails);
     return fails != 0;

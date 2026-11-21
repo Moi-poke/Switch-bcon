@@ -301,20 +301,6 @@ static hunt_t s_hunt;
 
 // ---- BAUD_SET (B §3) のCore1側状態。切替実行はCore1 (DMA/UART所有)。
 // Core0は要求 (baudx_req) の発行と保存drainのみ。
-#define BAUDX_GUARD_MS 100u   // 旧rate ACK送出後の双方guard (B §3机上値)
-#define BAUDX_REVERT_MS 2000u // 有効frameなき自動復帰 (B §3机上値)
-typedef enum { BAUDX_IDLE = 0, BAUDX_ARMED, BAUDX_MOVED } baudx_phase_t;
-typedef struct {
-    baudx_phase_t phase;
-    uint8_t target; // 目標index
-    uint8_t prev;   // 切替前index (復帰先)
-    uint8_t cur;    // 現rate index (Core1管理の正本)
-    uint32_t at;    // 切替予定時刻 (ARMED)
-    uint32_t revert_at;
-    uint8_t adopt_n;      // 新rateの連続有効frame数 (2で確定保存)
-    uint16_t err_base;    // adopt対の分断検出用
-    uint16_t drop_base;
-} baudx_t;
 static baudx_t s_baudx;
 
 // ---- SEQ再同期 (spec §3)。Core1専用・無錠 ----
@@ -873,20 +859,17 @@ static void core1_entry(void) {
             // Core1 (DMA/UART所有)。確定保存はcb側のadopt対が行う。
             {
                 bool req = false;
-                uint8_t ridx = 0u;
+                uint8_t ridx = 0u, actual = 0u;
                 mutex_enter_blocking(&g_m);
                 if (g_s.baudx_req) {
+                    actual = g_s.baud_idx;
                     g_s.baudx_req = false;
                     req = true;
                     ridx = g_s.baudx_idx;
                 }
                 mutex_exit(&g_m);
-                if (req && baud_idx_valid(ridx) && ridx != s_baudx.cur &&
-                    s_baudx.phase == BAUDX_IDLE) {
-                    s_baudx.target = ridx;
-                    s_baudx.prev = s_baudx.cur;
-                    s_baudx.at = now + BAUDX_GUARD_MS;
-                    s_baudx.phase = BAUDX_ARMED;
+                if (req) {
+                    (void)baud_change_request(&s_baudx, actual, ridx, now);
                 }
             }
             if (s_baudx.phase == BAUDX_ARMED &&

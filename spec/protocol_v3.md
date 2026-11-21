@@ -25,6 +25,7 @@
 | 4.13 | 2026-11-15 | KEYBOARDのSwitch互換修正。有線IF1を boot keyboard（subclass/protocol 1）から **report protocol（subclass/protocol 0）の HID keyboard** へ変更し、report descriptorを HID-Project BootKeyboard 互換の69B（consumer予約1B＋LED 8bit出力＋key usage 0x00-0xE7）へ差し替える。`GET_REPORT`(input) は現在の8Bを返し、control `SET_REPORT`(LED) は受けてACKする（OUT EPは追加しない）。config 66B・IF0 ProConバイト不変。FW_MINOR=14。 |
 | 4.14 | 2026-11-15 | KEYBOARDの取りこぼし対策。press→neutralが同一1ms tickに到着してもlatestのみで潰さないよう、有線USBのキーボード送出を16件FIFOへ変更（EP readyごとに1件送信、満杯時は最古を捨てて `kbdrop` に計数）。NEUTRAL/timeout-neutral/unmountでは未送出キューを破棄し、現在値（通常は全ゼロ）を再送する。フレーム・IF/config不変。FW_MINOR=15。 |
 | 4.15 | 2026-11-21 | CONTROLLER_INFO（0x24、LEN=1）を STATUS に付随して送出。起動時に適用した種別を返し、再起動待ちの保存値とは区別する。既存 STATUS / PLAYER_INFO は不変、PROTO_VER=4、FW_MINOR=16。 |
+| 4.16 | 2026-11-21 | UART探索後のBAUD_SET判定を起動時の内部値ではなく実速度に統一。起動時1Mbpsから115200bpsへ探索確定すると、1Mbps要求を変更不要として捨てていた問題を修正。フレーム・PROTO_VER=4不変、FW_MINOR=17。 |
 
 > フィールド追加・意味変更時は必ず本表と `PROTO_VER` を更新する。
 
