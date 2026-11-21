@@ -126,6 +126,8 @@ v3_live_t v3_on_frame(v3_session_t *s, uint8_t type,
             s->emulate_val = v;
             s->fx = FX_EMULATE_MODE;
             s->fx_arg = v;
+            // 周期STATUSを待つと500ms後の再起動が先になり、PCが失敗と誤認する。
+            ob_push(s, ACT_SEND_STATUS, 0);
             return V3_IGNORE;
         }
         case T_COLOR_GET:

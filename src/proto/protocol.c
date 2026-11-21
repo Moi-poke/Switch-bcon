@@ -40,6 +40,7 @@ int proto_expected_len(uint8_t type) {
         case T_PONG:          return 1;
         case T_RUMBLE:        return 2;
         case T_PLAYER_INFO:   return 2;
+        case T_CONTROLLER_INFO: return 1;
         case T_CAPTURE_START: return 1;
         case T_BEACON_START:  return 0;
         case T_COLOR_SET:     return 12;

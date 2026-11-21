@@ -172,6 +172,7 @@ static uint32_t s_cdc_last_ms; // CDC路の直近parser受理時刻 (resync境�
 static bool s_wired = true;
 static uint8_t s_emulate; // emulate-role (EMUL_ROLE_* in protocol.h)。
                           // TLV永続・再起動適用。既定0=ProCon (personality row 0)。
+static uint8_t s_active_emulate; // 起動時に適用した値。再起動待ちの保存値と分離。
 static bool s_baud_tx_ok; // hunt確定までUART1 TX抑制 (B-0)。起動時に初期化。
 static bool s_baud_was_locked; // re-hunt行の検出用 (起動時に初期化)。
 static uint32_t s_boot_baud; // 起動baud (ready表示用。BCBR/sweep解決済み)。
@@ -1040,6 +1041,7 @@ static void send_status(void) {
                    (g_vs.errcode != 0u) ? g_vs.errcode : perrcode, payload);
     // 要求元輸送へだけ送る (dual送出禁止)。周期分は後段の呼出側が輸送を決める。
     tx_frame(T_STATUS, payload, 7);
+    tx_frame(T_CONTROLLER_INFO, &s_active_emulate, 1);
 }
 
 // ---------------- Core0: FX実行 (dispatch受理の効果) ----------------
@@ -2021,6 +2023,7 @@ int main(void) {
     store_cap_load();
     s_wired = store_wired_load_def(WIRED_DEFAULT != 0); // 未保存時の既定
     s_emulate = store_emulate_load_def(0u); // 未保存/範囲外時の既定=ProCon
+    s_active_emulate = s_emulate;
     printf("wired=%d(wdef=%d) host=%d cap=%d wdt=%d emul=%u\n", s_wired ? 1 : 0, WIRED_DEFAULT,
            probe_host_known ? 1 : 0, probe_cap_valid ? 1 : 0,
            s_wdt_recovered ? 1 : 0, (unsigned)s_emulate);

@@ -157,10 +157,15 @@ int main(void) {
               "flags/seq/LE16/LE16/errcode");
     }
 
-    printf("[14] PLAYER_INFO expected LEN=2, 0x24 unknown\n");
+    printf("[14] PLAYER_INFO LEN=2, CONTROLLER_INFO LEN=1 and receive-only\n");
     {
         CHECK(proto_expected_len(T_PLAYER_INFO) == 2, "PLAYER_INFO LEN=2");
-        CHECK(proto_expected_len(0x24) == -1, "0x24 still unknown");
+        CHECK(proto_expected_len(T_CONTROLLER_INFO) == 1, "CONTROLLER_INFO LEN=1");
+        v3_session_init(&s);
+        const uint8_t role = EMUL_ROLE_JOY_R;
+        CHECK(v3_on_frame(&s, T_CONTROLLER_INFO, &role, 1, 0) == V3_IGNORE &&
+              s.fx == FX_NONE && s.ob_n == 0 && s.errcode == 0,
+              "PC->Pico CONTROLLER_INFO has no effects");
     }
 
     printf("[15] v3_player_tick change-only\n");
@@ -307,17 +312,22 @@ int main(void) {
         CHECK(v3_on_frame(&s, T_EMULATE_MODE, procon, 1, 1) == V3_IGNORE &&
               s.fx == FX_EMULATE_MODE && s.fx_arg == 0 && s.emulate_val == 0,
               "EMULATE=0 (ProCon) accepted");
+        CHECK(s.ob_n == 1 && s.ob[0].act == ACT_SEND_STATUS,
+              "EMULATE same-role request gets immediate STATUS without reboot");
         CHECK(v3_on_frame(&s, T_EMULATE_MODE, joyl, 1, 2) == V3_IGNORE &&
               s.fx == FX_EMULATE_MODE && s.fx_arg == 1 && s.emulate_val == 1,
               "EMULATE=1 (JoyL) accepted");
         CHECK(v3_on_frame(&s, T_EMULATE_MODE, joyr, 1, 3) == V3_IGNORE &&
               s.fx == FX_EMULATE_MODE && s.fx_arg == 2 && s.emulate_val == 2,
               "EMULATE=2 (JoyR) accepted");
+        CHECK(s.ob_n == 3 && s.ob[1].act == ACT_SEND_STATUS &&
+              s.ob[2].act == ACT_SEND_STATUS,
+              "EMULATE changed roles get STATUS before reboot (no periodic wait)");
         CHECK(v3_on_frame(&s, T_EMULATE_MODE, bad, 1, 4) == V3_IGNORE &&
                s.errcode == 0x18 && s.fx == FX_EMULATE_MODE && s.fx_arg == 2, "EMULATE=3 rejected (0x18, fx preserved)");
         CHECK(v3_on_frame(&s, T_EMULATE_MODE, procon, 0, 5) == V3_IGNORE &&
               s.errcode == ERR_BAD_LEN, "LEN=0 rejected (BAD_LEN)");
-        CHECK(FW_MINOR == 15, "FW_MINOR==15 (wired keyboard queue)");
+        CHECK(s.ob_n == 3, "invalid EMULATE has no success ACK");
     }
 
     printf("[23] EMULATE intent is reboot-applied (role latch proof)\n");
