@@ -89,6 +89,8 @@ v3_live_t v3_on_frame(v3_session_t *s, uint8_t type,
             s->wired_val = v;
             s->fx = FX_WIRED_MODE;
             s->fx_arg = v;
+            // 再起動前に受理を返す。周期STATUSだけではPC側が失敗と誤認する。
+            ob_push(s, ACT_SEND_STATUS, 0);
             return V3_IGNORE;
         }
         case T_STATUS_REQ:

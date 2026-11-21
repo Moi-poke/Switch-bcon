@@ -112,9 +112,17 @@ int main(void) {
         const uint8_t ok[] = { 0x01 };
         CHECK(v3_on_frame(&s, T_WIRED_MODE, bad, 1, 1) == V3_IGNORE &&
               s.errcode == 0x14 && s.fx == FX_NONE, "WIRED=2 rejected (0x14)");
+        CHECK(s.ob_n == 0, "invalid WIRED_MODE has no success ACK");
         CHECK(v3_on_frame(&s, T_WIRED_MODE, ok, 1, 2) == V3_IGNORE &&
               s.fx == FX_WIRED_MODE && s.fx_arg == 1 && s.wired_val == 1,
               "WIRED=1 accepted");
+        CHECK(s.ob_n == 1 && s.ob[0].act == ACT_SEND_STATUS,
+              "WIRED_MODE acknowledges immediately before reboot");
+        const uint8_t wireless[] = {0u};
+        CHECK(v3_on_frame(&s, T_WIRED_MODE, wireless, 1, 3) == V3_IGNORE &&
+              s.fx_arg == 0u && s.ob_n == 2 &&
+              s.ob[1].act == ACT_SEND_STATUS,
+              "wireless request also acknowledges without periodic STATUS");
     }
 
     printf("[10] STATUS_REQ queues STATUS + PLAYER_INFO piggyback\n");

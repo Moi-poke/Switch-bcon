@@ -26,6 +26,7 @@
 | 4.14 | 2026-11-15 | KEYBOARDの取りこぼし対策。press→neutralが同一1ms tickに到着してもlatestのみで潰さないよう、有線USBのキーボード送出を16件FIFOへ変更（EP readyごとに1件送信、満杯時は最古を捨てて `kbdrop` に計数）。NEUTRAL/timeout-neutral/unmountでは未送出キューを破棄し、現在値（通常は全ゼロ）を再送する。フレーム・IF/config不変。FW_MINOR=15。 |
 | 4.15 | 2026-11-21 | CONTROLLER_INFO（0x24、LEN=1）を STATUS に付随して送出。起動時に適用した種別を返し、再起動待ちの保存値とは区別する。既存 STATUS / PLAYER_INFO は不変、PROTO_VER=4、FW_MINOR=16。 |
 | 4.16 | 2026-11-21 | UART探索後のBAUD_SET判定を起動時の内部値ではなく実速度に統一。起動時1Mbpsから115200bpsへ探索確定すると、1Mbps要求を変更不要として捨てていた問題を修正。フレーム・PROTO_VER=4不変、FW_MINOR=17。 |
+| 4.17 | 2026-11-22 | WIRED_MODEの正常受付時に即時STATUS ACKを追加。周期STATUS直後の変更で、再起動が先に起きてPCが失敗と誤認する問題を修正。フレーム・PROTO_VER=4不変、FW_MINOR=18。 |
 
 > フィールド追加・意味変更時は必ず本表と `PROTO_VER` を更新する。
 
@@ -217,6 +218,8 @@ ERRCODE：`0x00 正常／0x01 LEN不正／0x02 CRC不一致／0x03 SEQ欠番／0
   切替は再起動で適用する (CYW43/BTstackの有無が起動時確定のため。
   受理後約500msで自発再起動する)。有線起動では無線一式を上げない
   (CYW43給電中はSwitch 2ドックがUSB列挙しない実測のため)。
+  正常受付時は再起動前に同じ輸送へ即時 STATUS ACK を返す（FW 0.18 以降）。
+  同じ方式の再指定にも応答し、周期 STATUS を待たない。
   取込・再生 (CAPTURE/BEACON) は無線起動でのみ有効。有線中の要求は
   ERRCODE `0x10`/`0x11` で拒否する (先にWIRED_MODE=0＋再起動が必要)。
 * STATUS_REQ：LEN0。即時STATUS返送（errcode=0x00）。
