@@ -27,6 +27,7 @@ enum {
     T_PONG          = 0x21, // Pico->PC LEN=1 echo of PING seq
     T_RUMBLE        = 0x22, // Pico->PC LEN=2 amp L/R (reserved v1)
     T_PLAYER_INFO   = 0x23, // Pico->PC LEN=2 lamp+flags
+    T_CONTROLLER_INFO = 0x24, // Pico->PC LEN=1 起動時に適用したrole (0/1/2)
     T_CAPTURE_START = 0x30, // PC->Pico LEN=1 seconds 1-60
     T_BEACON_START  = 0x31, // PC->Pico LEN=0
     T_COLOR_SET     = 0x32, // PC->Pico LEN=12 RGB x4

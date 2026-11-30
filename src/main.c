@@ -162,6 +162,7 @@ static uint32_t s_cdc_last_ms; // CDC路の直近parser受理時刻 (resync境�
 static bool s_wired = true;
 static uint8_t s_emulate; // emulate-role (EMUL_ROLE_* in protocol.h)。
                           // TLV永続・再起動適用。既定0=ProCon (personality row 0)。
+static uint8_t s_active_emulate; // 起動時に適用した値。再起動待ちの保存値と分離。
 static bool s_baud_tx_ok; // hunt確定までUART1 TX抑制 (B-0)。起動時に初期化。
 static bool s_baud_was_locked; // re-hunt行の検出用 (起動時に初期化)。
 static uint32_t s_boot_baud; // 起動baud (ready表示用。BCBR/sweep解決済み)。
@@ -292,20 +293,6 @@ static hunt_t s_hunt;
 
 // ---- BAUD_SET (B §3) のCore1側状態。切替実行はCore1 (DMA/UART所有)。
 // Core0は要求 (baudx_req) の発行と保存drainのみ。
-#define BAUDX_GUARD_MS 100u   // 旧rate ACK送出後の双方guard (B §3机上値)
-#define BAUDX_REVERT_MS 2000u // 有効frameなき自動復帰 (B §3机上値)
-typedef enum { BAUDX_IDLE = 0, BAUDX_ARMED, BAUDX_MOVED } baudx_phase_t;
-typedef struct {
-    baudx_phase_t phase;
-    uint8_t target; // 目標index
-    uint8_t prev;   // 切替前index (復帰先)
-    uint8_t cur;    // 現rate index (Core1管理の正本)
-    uint32_t at;    // 切替予定時刻 (ARMED)
-    uint32_t revert_at;
-    uint8_t adopt_n;      // 新rateの連続有効frame数 (2で確定保存)
-    uint16_t err_base;    // adopt対の分断検出用
-    uint16_t drop_base;
-} baudx_t;
 static baudx_t s_baudx;
 
 // ---- SEQ再同期 (spec §3)。Core1専用・無錠 ----
@@ -850,20 +837,17 @@ static void core1_entry(void) {
             // Core1 (DMA/UART所有)。確定保存はcb側のadopt対が行う。
             {
                 bool req = false;
-                uint8_t ridx = 0u;
+                uint8_t ridx = 0u, actual = 0u;
                 mutex_enter_blocking(&g_m);
                 if (g_s.baudx_req) {
+                    actual = g_s.baud_idx;
                     g_s.baudx_req = false;
                     req = true;
                     ridx = g_s.baudx_idx;
                 }
                 mutex_exit(&g_m);
-                if (req && baud_idx_valid(ridx) && ridx != s_baudx.cur &&
-                    s_baudx.phase == BAUDX_IDLE) {
-                    s_baudx.target = ridx;
-                    s_baudx.prev = s_baudx.cur;
-                    s_baudx.at = now + BAUDX_GUARD_MS;
-                    s_baudx.phase = BAUDX_ARMED;
+                if (req) {
+                    (void)baud_change_request(&s_baudx, actual, ridx, now);
                 }
             }
             if (s_baudx.phase == BAUDX_ARMED &&
@@ -1018,6 +1002,7 @@ static void send_status(void) {
                    (g_vs.errcode != 0u) ? g_vs.errcode : perrcode, payload);
     // 要求元輸送へだけ送る (dual送出禁止)。周期分は後段の呼出側が輸送を決める。
     tx_frame(T_STATUS, payload, 7);
+    tx_frame(T_CONTROLLER_INFO, &s_active_emulate, 1);
 }
 
 // ---------------- Core0: FX実行 (dispatch受理の効果) ----------------
@@ -2037,6 +2022,7 @@ int main(void) {
     store_cap_load();
     s_wired = store_wired_load_def(WIRED_DEFAULT != 0); // 未保存時の既定
     s_emulate = store_emulate_load_def(0u); // 未保存/範囲外時の既定=ProCon
+    s_active_emulate = s_emulate;
     printf("wired=%d(wdef=%d) host=%d cap=%d wdt=%d emul=%u\n", s_wired ? 1 : 0, WIRED_DEFAULT,
            probe_host_known ? 1 : 0, probe_cap_valid ? 1 : 0,
            s_wdt_recovered ? 1 : 0, (unsigned)s_emulate);

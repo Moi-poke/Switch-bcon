@@ -176,6 +176,26 @@ int main(void) {
       link_stats_seq_resync(NULL); /* NULLで落ちない */
       CHECK(1, "resync(NULL) safe"); }
 
+    printf("[11] CONTROLLER_INFO: role is explicit, malformed length rejected\n");
+    for (uint8_t role = 0u; role < 3u; role++) {
+        uint8_t frame[16];
+        size_t n = frame_build(frame, T_CONTROLLER_INFO, &role, 1, role);
+        parser_init(&p, cb, NULL, &st);
+        hits = 0;
+        parser_feed_buf(&p, frame, n);
+        CHECK(hits == 1 && lt == 0x24u && ll == 1u && lp[0] == role,
+              "active role survives frame roundtrip");
+    }
+    {
+        uint8_t frame[16], bad[2] = {0, 1};
+        size_t n = frame_build(frame, T_CONTROLLER_INFO, bad, 2, 0);
+        parser_init(&p, cb, NULL, &st);
+        hits = 0;
+        parser_feed_buf(&p, frame, n);
+        CHECK(hits == 0 && st.errcode == ERR_BAD_LEN,
+              "invalid controller info cannot masquerade as ProCon");
+    }
+
     printf("\nRESULT: %s (%d failures)\n", fails == 0 ? "ALL PASS" : "HAS FAILURES", fails);
     return fails;
 }
