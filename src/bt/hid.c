@@ -198,6 +198,9 @@ void probe_can_send_now(void)
     } else if (probe_full_mode) {
         int16_t imu[IMU3_AXES] = {0};
         int16_t imu3[IMU3_SLOTS][IMU3_AXES] = {{0}};
+        uint8_t f[BT_INPUT30_IMU_LEN];
+        uint8_t btn3[3];
+        uint8_t sticks6[6];
         bool imu_valid;
         uint16_t len;
         joy_pack_btn3(probe_procon_u32, probe_role, btn3);
