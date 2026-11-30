@@ -178,6 +178,19 @@ target_include_directories(test_bt_input PRIVATE
   ../../src/usb
   ../../src/bt
 )
+add_executable(test_imu3
+  test_imu3.c
+  ../../src/proto/imu3.c
+  ../../src/proto/protocol.c
+  ../../src/proto/pack.c
+  ../../src/proto/spi.c
+  ../../src/proto/dispatch.c
+  ../../src/usb/usb_hid.c
+)
+target_include_directories(test_imu3 PRIVATE
+  ../../src/proto
+  ../../src/usb
+)
 add_executable(test_virt_tick
   test_virt_tick.c
   ../../src/proto/protocol.c
@@ -186,7 +199,7 @@ add_executable(test_virt_tick
 )
 target_include_directories(test_virt_tick PRIVATE ../../src/proto)
 
-# Phase 0: IMU_DUMMY=ON構成のときだけ定義する。既存15件には触れない。
+# Phase 0: IMU_DUMMY=ON構成のときだけ定義する。既存host testsには触れない。
 # 構成マトリクスは -DIMU_DUMMY_*= で切る (既定=A: MODE1/MASK7/FORCE0)。
 option(IMU_DUMMY "Phase 0 dummy IMU host test" OFF)
 set(IMU_DUMMY_MODE 1 CACHE STRING "Dummy mode (0=SINE, 1=STEP)")
@@ -266,6 +279,7 @@ add_test(NAME reconnect_policy COMMAND test_reconnect_policy)
 add_test(NAME usb_cdc COMMAND test_usb_cdc)
 add_test(NAME bt_input COMMAND test_bt_input)
 add_test(NAME virt_tick COMMAND test_virt_tick)
+add_test(NAME imu3 COMMAND test_imu3)
 if(IMU_DUMMY)
   add_test(NAME imu_dummy COMMAND test_imu_dummy)
 endif()
