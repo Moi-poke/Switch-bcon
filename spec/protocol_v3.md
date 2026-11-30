@@ -24,6 +24,7 @@
 | 4.12 | 2026-11-04 | KEYBOARD新設（0x3C・PC→Pico・LEN=8）。HID boot keyboard report（modifiers 1B＋reserved 1B＋keycode 6B）を全状態で受け、有線USB profileの2番目のHID IF（boot keyboard・IN `0x82`・8B・`bInterval 8`）へ変化時のみ送出する。有線USB configは純正ProCon IF（41B分・バイト不変）＋keyboard IF 25B＝66B。無線（CDC）profileではフレームを受理・保持するが送出先のHID IFが無いため出力しない。NEUTRALとtimeout-neutralはキーボードも解放する。PROTO_VER=4維持・FW_MINOR=13。 |
 | 4.13 | 2026-11-15 | KEYBOARDのSwitch互換修正。有線IF1を boot keyboard（subclass/protocol 1）から **report protocol（subclass/protocol 0）の HID keyboard** へ変更し、report descriptorを HID-Project BootKeyboard 互換の69B（consumer予約1B＋LED 8bit出力＋key usage 0x00-0xE7）へ差し替える。`GET_REPORT`(input) は現在の8Bを返し、control `SET_REPORT`(LED) は受けてACKする（OUT EPは追加しない）。config 66B・IF0 ProConバイト不変。FW_MINOR=14。 |
 | 4.14 | 2026-11-15 | KEYBOARDの取りこぼし対策。press→neutralが同一1ms tickに到着してもlatestのみで潰さないよう、有線USBのキーボード送出を16件FIFOへ変更（EP readyごとに1件送信、満杯時は最古を捨てて `kbdrop` に計数）。NEUTRAL/timeout-neutral/unmountでは未送出キューを破棄し、現在値（通常は全ゼロ）を再送する。フレーム・IF/config不変。FW_MINOR=15。 |
+| 4.15 | 2026-12-01 | IMU_SAMPLEを0x30 report同期で一回消費する。3件は順序維持、3件未満は不足gyroを0補完、4件以上は古いgyroをslot0へ合計し最新2件をslot1/2へ保持する。新着なしのgyro再生と100ms超の未消費動作再生を防止。フレーム形状不変のため PROTO_VER=4・FW_MINOR=15据置。 |
 
 > フィールド追加・意味変更時は必ず本表と `PROTO_VER` を更新する。
 
@@ -340,14 +341,23 @@ Off  Field  Size  説明
 
 * PC→Pico方向のみ。200Hz（5ms）送信を想定。STATE（120Hz）と独立した周期で送る。
 * 値はSwitch ProCon出力用の生値そのもの（量子化・軸変換はPC側で完了させる）。
-  Picoは検証（LEN=12のみ受理）して最新3件を保持し、USB/BT 0x30生成時に3スロットへ載せる
-  （履歴不足時は最新値の複製）。
+  Picoは検証（LEN=12のみ受理）してサンプルを蓄積し、USB/BT 0x30を生成するたびに
+  前回0x30以降に届いた全サンプルを1回だけ消費して3スロットへ詰める
+  （report同期。最新3件リングではない）。
+  - 3件: 到着順のまま3スロットへ入れる（5ms階段を保存。従来と同一）。
+  - 3件未満: 到着順にgyroを置き、残りスロットのgyroは0。accelは最新サンプルを全スロットへ。
+  - 4件以上: 最新2件をslot1/2に残し、それより古い全サンプルのgyro和をslot0へ畳む。
+    3スロットのgyro合計は消費した全サンプルの合計に一致する。和はint64で計算し、
+    int16飽和分は次スロットへ繰り越す。3スロットに収まらない分はラップさせず捨てる。
+  - 新着0件の0x30: gyro=0・accel最新。前回消費したスロットを再生しない。
 * 無線（BT）時はUSB-CDC輸送（§2.1）で同じ `T_IMU_SAMPLE` を受ける。BT 0x30への反映は
   §12.4、生成・role変換・`0x41`換算はUSB 0x30と同一実装（`usb_build_30_report`）を共有する。
 * 帯域：17B×200Hz=3.4KB/s（1Mbpsの3%未満）。STATEと合わせても余裕がある。
-* timeout：Picoは最終受信から100msでgyro→0、500msで静止値（0,0,0x1000,0,0,0）へ落とす。
-  100msのgyro→0は3スロット（USB/BT共通の `bcon_imu3`）にも適用する。
-  IMU未受信時の0x30 IMUは従来通り（ProCon=静止1g・Joy役=ゼロ）。
+* timeout: 新着0件の0x30ではgyro=0（前回スロットを再生しない）。未消費サンプルは
+  0x30が100ms来ない場合に破棄する（遅延レポートで古い動きを再生しない。100ms以内の
+  バーストは積分を保存）。最終受信から500msで静止値（0,0,0x1000,0,0,0）へ落とす。
+  100msを超えて遅延した未消費分は意図的に破棄し、その区間の角度は保存対象外。
+* IMU未受信時の0x30 IMUは従来通り（ProCon=静止1g・Joy役=ゼロ）。
 * 有効時の反映範囲：USB（有線）0x30 は role0（ProCon）のみ反映する。role1/2 は
   IMU未受信時と同じ静的値（36Bゼロ）を送る。BT（無線）は §12.4 の通り全roleで反映する。
 * STATEのtimeout-neutral（§8・200ms）とは独立。IMU停止はボタンを解放しない。
@@ -655,6 +665,8 @@ BT（`reply_spi`、`src/bt/hid.c`）:
   role変換（role2 の Rx(180°)=Y/Z反転。§12.1）・`0x41` 感度換算・未受信時の静止値
   （ProCon=静止1g・Joy役=36Bゼロ）はUSBとバイト一致する。BT側に複製を持たない
   （`src/bt/hid_pack.c` は A1/30/12Bの組み立てとIMU 36Bの貼付のみ）。
+  サンプル消費もUSB 0x30と同じくreport同期で、0x30を組む時に前回以降の未消費分を
+  1回だけ `bcon_imu_take3()` で取り出す。0x21応答はIMUを持たないため消費しない。
 - 送信周期：full mode は IMU有効 15ms・無効 7ms。ペア前（full mode 前）は 100ms の空
   `A1 00` のまま。
 - `timer`（0x30 `[2]`・0x21 `[2]`）は5ms刻み（`ms/5`）。USB側 `usb_wired_timer_now` と同値で、
