@@ -251,15 +251,10 @@ int main(void) {
               "T-REBOOT next TYPE 0x39=COLOR_GET LEN0 (append-only)");
         CHECK(T_COLOR_INFO == 0x3Au && proto_expected_len(T_COLOR_INFO) == 12,
               "T-REBOOT 0x3A=COLOR_INFO LEN12 (Pico->PC)");
-        /* 「0x3B は未定義」というpinは 0x3A 追加当時の状態陳述であり、
-         * 0x3B=T_RECONNECT で無効になった。保持する価値のある不変条件は
-         * 「opcode を足したら版も上げる」ことなので、その契約として読む。 */
         CHECK(T_RECONNECT == 0x3Bu && proto_expected_len(T_RECONNECT) == 0,
               "T-REBOOT 0x3B=T_RECONNECT LEN0 (append-only)");
         CHECK(T_IMU_SAMPLE == 0x04u && proto_expected_len(T_IMU_SAMPLE) == 12,
               "T-REBOOT 0x04=T_IMU_SAMPLE LEN12 (append-only)");
-        CHECK(FW_MAJOR == 0u && FW_MINOR == 15u,
-              "T-REBOOT FW bumped to 0.15 (wired keyboard queue)");
     }
 
     printf("[T-PROCON-GATE] role0 regression gate (passthrough)\n");

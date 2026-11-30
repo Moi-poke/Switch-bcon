@@ -33,3 +33,22 @@ typedef struct {
 
 void baud_lock_reset(baud_lock_t *l);
 bool baud_lock_feed(baud_lock_t *l, bool frame_ok);
+
+#define BAUDX_GUARD_MS 100u   // 旧rate ACK送出後の双方guard (B §3机上値)
+#define BAUDX_REVERT_MS 2000u // 有効frameなき自動復帰 (B §3机上値)
+typedef enum { BAUDX_IDLE = 0, BAUDX_ARMED, BAUDX_MOVED } baudx_phase_t;
+typedef struct {
+    baudx_phase_t phase;
+    uint8_t target; // 目標index
+    uint8_t prev;   // 切替前index (復帰先)
+    uint8_t cur;    // BAUD_SET切替中のrate。受付時に実速度から同期する。
+    uint32_t at;    // 切替予定時刻 (ARMED)
+    uint32_t revert_at;
+    uint8_t adopt_n;      // 新rateの連続有効frame数 (2で確定保存)
+    uint16_t err_base;    // adopt対の分断検出用
+    uint16_t drop_base;
+} baudx_t;
+
+// 探索で変わった実速度を正として切替を予約する。起動時のcurに依存しない。
+bool baud_change_request(baudx_t *change, uint8_t actual, uint8_t requested,
+                         uint32_t now_ms);

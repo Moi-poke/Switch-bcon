@@ -24,6 +24,9 @@
 | 4.12 | 2026-11-04 | KEYBOARD新設（0x3C・PC→Pico・LEN=8）。HID boot keyboard report（modifiers 1B＋reserved 1B＋keycode 6B）を全状態で受け、有線USB profileの2番目のHID IF（boot keyboard・IN `0x82`・8B・`bInterval 8`）へ変化時のみ送出する。有線USB configは純正ProCon IF（41B分・バイト不変）＋keyboard IF 25B＝66B。無線（CDC）profileではフレームを受理・保持するが送出先のHID IFが無いため出力しない。NEUTRALとtimeout-neutralはキーボードも解放する。PROTO_VER=4維持・FW_MINOR=13。 |
 | 4.13 | 2026-11-15 | KEYBOARDのSwitch互換修正。有線IF1を boot keyboard（subclass/protocol 1）から **report protocol（subclass/protocol 0）の HID keyboard** へ変更し、report descriptorを HID-Project BootKeyboard 互換の69B（consumer予約1B＋LED 8bit出力＋key usage 0x00-0xE7）へ差し替える。`GET_REPORT`(input) は現在の8Bを返し、control `SET_REPORT`(LED) は受けてACKする（OUT EPは追加しない）。config 66B・IF0 ProConバイト不変。FW_MINOR=14。 |
 | 4.14 | 2026-11-15 | KEYBOARDの取りこぼし対策。press→neutralが同一1ms tickに到着してもlatestのみで潰さないよう、有線USBのキーボード送出を16件FIFOへ変更（EP readyごとに1件送信、満杯時は最古を捨てて `kbdrop` に計数）。NEUTRAL/timeout-neutral/unmountでは未送出キューを破棄し、現在値（通常は全ゼロ）を再送する。フレーム・IF/config不変。FW_MINOR=15。 |
+| 4.15 | 2026-11-21 | CONTROLLER_INFO（0x24、LEN=1）を STATUS に付随して送出。起動時に適用した種別を返し、再起動待ちの保存値とは区別する。既存 STATUS / PLAYER_INFO は不変、PROTO_VER=4、FW_MINOR=16。 |
+| 4.16 | 2026-11-21 | UART探索後のBAUD_SET判定を起動時の内部値ではなく実速度に統一。起動時1Mbpsから115200bpsへ探索確定すると、1Mbps要求を変更不要として捨てていた問題を修正。フレーム・PROTO_VER=4不変、FW_MINOR=17。 |
+| 4.17 | 2026-11-22 | WIRED_MODEの正常受付時に即時STATUS ACKを追加。周期STATUS直後の変更で、再起動が先に起きてPCが失敗と誤認する問題を修正。フレーム・PROTO_VER=4不変、FW_MINOR=18。 |
 
 > フィールド追加・意味変更時は必ず本表と `PROTO_VER` を更新する。
 
@@ -120,6 +123,7 @@ Offset  Field    Size  説明
 | 0x21 | PONG | Pico→PC | 1 | PING自身seqをエコー |
 | 0x22 | RUMBLE | Pico→PC | 2 | 振動振幅（変化時のみ送出） |
 | 0x23 | PLAYER_INFO | Pico→PC | 2 | プレイヤーランプ＋IMU/振動フラグ（変化時・STATUS_REQ付随） |
+| 0x24 | CONTROLLER_INFO | Pico→PC | 1 | 起動時に適用した種別（STATUS 付随） |
 | 0x30 | CAPTURE_START | PC→Pico | 1 | wake取込開始・秒数1-60 |
 | 0x31 | BEACON_START | PC→Pico | 0 | wake再生（約1.5s） |
 | 0x32 | COLOR_SET | PC→Pico | 12 | 本体色RGB×4 |
@@ -214,6 +218,8 @@ ERRCODE：`0x00 正常／0x01 LEN不正／0x02 CRC不一致／0x03 SEQ欠番／0
   切替は再起動で適用する (CYW43/BTstackの有無が起動時確定のため。
   受理後約500msで自発再起動する)。有線起動では無線一式を上げない
   (CYW43給電中はSwitch 2ドックがUSB列挙しない実測のため)。
+  正常受付時は再起動前に同じ輸送へ即時 STATUS ACK を返す（FW 0.18 以降）。
+  同じ方式の再指定にも応答し、周期 STATUS を待たない。
   取込・再生 (CAPTURE/BEACON) は無線起動でのみ有効。有線中の要求は
   ERRCODE `0x10`/`0x11` で拒否する (先にWIRED_MODE=0＋再起動が必要)。
 * STATUS_REQ：LEN0。即時STATUS返送（errcode=0x00）。
@@ -226,6 +232,8 @@ ERRCODE：`0x00 正常／0x01 LEN不正／0x02 CRC不一致／0x03 SEQ欠番／0
   拒否（0x18。CONFIG拒否式 `0x10|(TYPE&0x0F)` 通り）。Flash保存（TAG `BCEM`）・
   起動時復元。切替はWIRED_MODEと同型の再起動適用（受理後約500msで自発再起動。
   BTstack/CYW43/descriptorが起動時確定のため。変化なしの再送では再起動しない）。
+  受理時は同じ輸送へ即時 STATUS ACK（FW 0.16 以降は CONTROLLER_INFO も付随）を返す。
+  同じ種別の再指定にも応答する。周期 STATUS に依存せず、再起動前に受理を確認できる。
   STATE取込はrole非依存u32のまま。roleはCore0のpack/outputにのみ効く。
   追加コマンドのためPROTO_VERは4のまま（版交渉は不変。旧PCツールはそのまま動く）。
   FW_MINORは1→2に上げる（HELLO_ACK `[2]` が2を返す）。
@@ -265,6 +273,15 @@ BEACON再生そのものは成功信号ではない（再生可否はbit2で判�
 初回SUB 0x30受信後に有効化し、変化時のみ送出する（lamp/flagsのバイト比較。
 bit2以降の変化も送出対象）。STATUS_REQ受信時はSTATUSに付随して送出する。
 PROTO_VER=4・LEN=2のまま（新規フレームなし・FW_MINOR据置）。
+
+### 5.8.1 CONTROLLER_INFO (LEN=1)
+
+`[0]=起動時に適用した role（0=ProCon、1=Joy-Con L、2=Joy-Con R）`。
+FW 0.16 以降は、STATUS_REQ への応答・周期送信・CONFIG ACK など、STATUS の直後に同じ輸送へ送る。
+Switch 未接続でも取得できる。EMULATE_MODE の保存後、再起動前は従来の適用値を返す。
+新しい保存値は再起動後の応答で確認する。既存 STATUS 7B、PLAYER_INFO 2B とその意味は変更しない。
+旧 FW は本フレームを送らないため、PC は未受信を ProCon と解釈してはならない。
+未知 role も既知の種別へ丸めず不明として扱う。PC→Pico 方向では副作用なしで無視する。
 
 ### 5.9 COLOR_GET (LEN=0) / COLOR_INFO (LEN=12、送出)
 
