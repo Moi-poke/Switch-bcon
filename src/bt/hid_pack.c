@@ -40,11 +40,13 @@ bool bt_imu_sensitivity_args(const uint8_t *report, int report_size,
 
 uint32_t bt_input_interval_ms(bool full_mode, bool imu_enabled)
 {
+    (void)imu_enabled;
     if (!full_mode) {
         return 100u;
     }
-    /* 0x30には5ms間隔のIMU試料を3スロット格納する。同じ3試料を
-     * 15ms未満で反復送信すると、受信側が各スロットを新しい5ms試料
-     * として処理し、実時間より過大に積分する可能性がある。 */
-    return imu_enabled ? 15u : 7u;
+    /* アイドル定期送信は15ms (BTstack timer丸め後の実測~16.5ms / 60Hz) に統一し、
+     * ACL輻輳とcswスパイクを防ぐ。IMU非ストリーミング時の実入力変化は
+     * probe_notify_input_changed()の即送信経路が担う。
+     * IMU送信中は5ms間隔の3試料を15ms未満で再送しないためにも15msを要する。 */
+    return 15u;
 }

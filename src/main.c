@@ -1652,6 +1652,7 @@ static void core0_slow_1ms(uint32_t now) {
     }
 
     if (!s_wired) {
+        probe_poll_input_retry(now);
         link_poll(now);
     }
     watchdog_update();

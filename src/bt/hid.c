@@ -7,7 +7,9 @@
 #include <string.h>
 
 #include "hid.h"
+#include "pico/time.h"
 #include "spi.h"
+#include "switch_timer.h"
 #include "link.h"
 #include "store.h"
 #include "bt_compat.h"
@@ -19,14 +21,21 @@
 #include "imu3.h"    /* report同期IMUは0x30生成時に消費する (§5.13) */
 
 /* PC由来IMU (所有元 main.c)。0x30生成時にbcon_imu_take3()で消費する。
- * 0x21応答はIMUを持たないため消費しない。 */
+ * 0x21応答はIMUを持たないため消費しない。
+ * bcon_imu_streaming: PCからT_IMU_SAMPLEを実受信中のときのみtrue。 */
+extern bool bcon_imu_streaming;
 
 #define HID_REPLY_WANT (2u + 48u)
 
 /* IMU 0x30 の構成ログは接続ごとに各1回だけ出す (0x40再enableで再ログしない)。 */
 static bool s_imu_report_logged;
 static bool s_imu_fallback_logged;
-static uint32_t s_last_state_sent_ms;
+/* 実入力変化由来の0x30送信時刻のみを追う (定期heartbeat送信と分離)。 */
+static uint32_t s_last_input_sent_ms;
+static bool s_input_sent_ever;
+static bool s_input_dirty;
+static bool s_input_send_pending;
+static switch_timer_t s_bt_timer;
 
 /* ---- 入力状態 ---- */
 uint8_t probe_btn[3];
@@ -132,6 +141,11 @@ void probe_hid_reset(void)
     probe_btn_press_count = 0u;
     s_imu_report_logged = false;
     s_imu_fallback_logged = false;
+    s_last_input_sent_ms = 0u;
+    s_input_sent_ever = false;
+    s_input_dirty = false;
+    s_input_send_pending = false;
+    switch_timer_reset(&s_bt_timer);
     probe_input_reset();
 }
 
@@ -143,27 +157,53 @@ void probe_request_send(void)
     }
 }
 
-void probe_notify_input_changed(uint32_t now_ms)
+static void request_input_send_if_ready(uint32_t now_ms)
 {
-    if (probe_hid_cid == 0u || !probe_full_mode || probe_imu_enabled ||
-        probe_send_now_wanted) {
+    if (probe_send_now_wanted) {
         return;
     }
-    if ((uint32_t)(now_ms - s_last_state_sent_ms) >= 3u) {
+    if (!s_input_sent_ever || (uint32_t)(now_ms - s_last_input_sent_ms) >= 3u) {
+        s_input_dirty = false;
+        s_input_send_pending = true;
         hid_device_request_can_send_now_event(probe_hid_cid);
         probe_send_now_wanted = true;
     }
 }
 
-uint32_t probe_send_interval_ms(void)
+void probe_notify_input_changed(uint32_t now_ms)
 {
-    return bt_input_interval_ms(probe_full_mode, probe_imu_enabled);
+    bool imu_pace = (probe_imu_enabled && bcon_imu_streaming);
+    if (probe_hid_cid == 0u || !probe_full_mode || imu_pace) {
+        return;
+    }
+    s_input_dirty = true;
+    request_input_send_if_ready(now_ms);
 }
 
-/* 0x30/0x21のtimerは5ms刻み。USB側 usb_wired_timer_now と同値。 */
+void probe_poll_input_retry(uint32_t now_ms)
+{
+    if (!s_input_dirty || probe_hid_cid == 0u || !probe_full_mode ||
+        probe_send_now_wanted) {
+        return;
+    }
+    if (probe_imu_enabled && bcon_imu_streaming) {
+        s_input_dirty = false;
+        return;
+    }
+    request_input_send_if_ready(now_ms);
+}
+
+uint32_t probe_send_interval_ms(void)
+{
+    bool imu_pace = (probe_imu_enabled && bcon_imu_streaming);
+    return bt_input_interval_ms(probe_full_mode, imu_pace);
+}
+
+/* 0x30/0x21のtimerは5ms刻み。高頻度送出時の同値重複・逆行を防ぐため
+ * usb_wired.c と共通の switch_timer_t で厳密単調・ゼロドリフト生成する。 */
 static uint8_t probe_timer_now(void)
 {
-    probe_report_timer = (uint8_t)(btstack_run_loop_get_time_ms() / 5u);
+    probe_report_timer = switch_timer_next_us(&s_bt_timer, time_us_32());
     return probe_report_timer;
 }
 
@@ -235,7 +275,13 @@ void probe_can_send_now(void)
             s_imu_report_logged = true;
         }
         hid_device_send_interrupt_message(probe_hid_cid, f, len);
-        s_last_state_sent_ms = btstack_run_loop_get_time_ms();
+        if (s_input_send_pending) {
+            s_last_input_sent_ms = btstack_run_loop_get_time_ms();
+            s_input_sent_ever = true;
+            s_input_send_pending = false;
+        }
+        /* 定期送信でも最新姿勢を今送出したため、保留dirtyを解消して二重送信を防ぐ。 */
+        s_input_dirty = false;
         probe_state_sent++;
     } else {
         uint8_t f[3];

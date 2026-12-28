@@ -15,6 +15,7 @@
 
 #include "usb_wired.h"
 #include "usb_hid.h"
+#include "switch_timer.h"
 #include "imu3.h" /* report同期IMUは0x30生成時に消費する (§5.13) */
 #if IMU_DUMMY
 #include "imu_dummy.h"
@@ -34,34 +35,13 @@ extern uint32_t bcon_usb_rumble_n; /* 所有元main.c。USB振動0x10受信累�
 extern bool bcon_wired_imu; /* 所有元main.c。有線0x40受信flag (PLAYER_INFO bit0へ) */
 extern bool bcon_imu_streaming; /* 所有元main.c。PCからT_IMU_SAMPLE実受信中のみtrue */
 
-/* timer換算 (5ms刻み)。32bit us差分積算で64bit除算を排除しwrap-safeを維持。
- * 8ms/16ms周期ではwhileが1〜3回回るだけで除算ゼロ。 */
-static uint32_t s_timer_ref_us;
-static uint8_t s_timer_val;
-static bool s_timer_init;
+/* timer換算 (5ms刻み)。無線BT (hid.c) と共通の switch_timer_t を使用し、
+ * 通常時は厳密5ms/tick・高頻度時は同値重複と逆行を防ぐ (除算レス・wrap-safe)。 */
+static switch_timer_t s_wired_timer;
 
 uint8_t __not_in_flash_func(usb_wired_timer_now)(void)
 {
-    uint32_t now_us = time_us_32();
-    if (!s_timer_init) {
-        s_timer_ref_us = now_us;
-        s_timer_val = (uint8_t)(to_ms_since_boot(get_absolute_time()) / 5u);
-        s_timer_init = true;
-        return s_timer_val;
-    }
-    uint32_t delta = (uint32_t)(now_us - s_timer_ref_us);
-    if (delta >= 250000u) {
-        uint32_t steps = delta / 5000u;
-        s_timer_ref_us += steps * 5000u;
-        s_timer_val = (uint8_t)(s_timer_val + steps);
-    } else {
-        while (delta >= 5000u) {
-            delta -= 5000u;
-            s_timer_ref_us += 5000u;
-            s_timer_val++;
-        }
-    }
-    return s_timer_val;
+    return switch_timer_next_us(&s_wired_timer, time_us_32());
 }
 #define USB_WIRED_REPORT_ID_INPUT 0x30u
 #define USB_WIRED_INPUT_LEN 64u
@@ -169,7 +149,7 @@ void usb_wired_init(void)
     kick81_done = false;
     last_input_ms = 0u;
     jit_state_reset();
-    s_timer_init = false;
+    switch_timer_reset(&s_wired_timer);
     kb_queue_reset();
 #if IMU_DUMMY_DIAG
     imu_dummy_reset_state_why(imud_line, sizeof(imud_line), "init");

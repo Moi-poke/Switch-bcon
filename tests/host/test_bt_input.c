@@ -6,6 +6,7 @@
 #include <string.h>
 
 #include "../../src/bt/hid_pack.h"
+#include "../../src/proto/switch_timer.h"
 #include "../../src/usb/usb_hid.h"
 
 static int fails = 0;
@@ -184,11 +185,52 @@ int main(void)
         CHECK(!bt_imu_sensitivity_args(r, 12, &g, NULL), "NULL accel -> false");
     }
 
-    printf("[6] 0x30 send interval (full: IMU off 7ms / on 15ms)\n");
+    printf("[6] 0x30 send interval (pre-full 100ms / full 15ms unified)\n");
     CHECK(bt_input_interval_ms(false, false) == 100u, "pre-full -> 100ms");
     CHECK(bt_input_interval_ms(false, true) == 100u, "pre-full IMU on -> 100ms");
-    CHECK(bt_input_interval_ms(true, false) == 7u, "full IMU off -> 7ms");
+    CHECK(bt_input_interval_ms(true, false) == 15u, "full IMU off -> 15ms");
     CHECK(bt_input_interval_ms(true, true) == 15u, "full IMU on -> 15ms");
+
+    printf("[7] switch_timer_t (strict monotonic, zero drift, wrap-safe)\n");
+    {
+        switch_timer_t st;
+        uint8_t v0, v1, v2, v3, v4;
+        switch_timer_reset(&st);
+        /* 通常8ms周期: 5ms/tick の厳密積算 (+1, +2, +1, +2) */
+        v0 = switch_timer_next_us(&st, 100000u);
+        v1 = switch_timer_next_us(&st, 108000u);
+        v2 = switch_timer_next_us(&st, 116000u);
+        v3 = switch_timer_next_us(&st, 124000u);
+        v4 = switch_timer_next_us(&st, 132000u);
+        CHECK(v0 == 20u && v1 == 21u && v2 == 23u && v3 == 24u && v4 == 26u,
+              "8ms cadence exact 5ms/tick (+1,+2,+1,+2)");
+
+        /* 5ms未満の3連バースト: 同値(0)も逆行(255)も出ず厳密+1 */
+        v0 = switch_timer_next_us(&st, 133000u);
+        v1 = switch_timer_next_us(&st, 134000u);
+        v2 = switch_timer_next_us(&st, 135000u);
+        CHECK(v0 == 27u && v1 == 28u && v2 == 29u,
+              "sub-5ms burst advances +1 without dup or regress");
+
+        /* バースト直後の15ms経過: 時刻借金なく即+3で復帰 */
+        v3 = switch_timer_next_us(&st, 150000u);
+        CHECK(v3 == 32u, "15ms after burst resumes exact +3");
+
+        /* 8-bit ラップ (0xFF -> 0x00) */
+        switch_timer_reset(&st);
+        st.inited = true;
+        st.ref_us = 10000u;
+        st.val = 0xFFu;
+        CHECK(switch_timer_next_us(&st, 10500u) == 0x00u,
+              "8-bit wrap 0xFF -> 0x00 on sub-5ms call");
+
+        /* 32-bit now_us ラップ (0xFFFFFF00 -> 0x00001500 = +5632us = +1 tick) */
+        switch_timer_reset(&st);
+        v0 = switch_timer_next_us(&st, 0xFFFFFF00u);
+        v1 = switch_timer_next_us(&st, 0x00001500u);
+        CHECK((uint8_t)(v1 - v0) == 1u,
+              "32-bit us counter wrap advances +1 tick");
+    }
 
     /* 未使用警告抑止は無し (全変数を検査で使用)。 */
 
