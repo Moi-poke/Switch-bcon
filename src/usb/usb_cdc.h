@@ -48,6 +48,8 @@ void usb_cdc_log_task(void);
 bool usb_cdc_log_ready(void);
 /* 破棄した行数 (診断用)。 */
 uint32_t usb_cdc_log_dropped(void);
+/* TinyUSBイベント・CDCデータRX・送信可能なlog CDCのいずれかが保留中か (ロックフリー)。 */
+bool usb_cdc_has_work(void);
 
 #ifdef __cplusplus
 }

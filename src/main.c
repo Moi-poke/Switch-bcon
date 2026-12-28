@@ -190,8 +190,8 @@ static uint32_t s_cdc_rx_frames; // Core0-local CDC受理カウンタ (mutex不�
 #define LOG_RING_SIZE 2048u
 #define LOG_RING_MASK (LOG_RING_SIZE - 1u)
 static char s_u0_ring[LOG_RING_SIZE];
-static uint16_t s_u0_r;
-static uint16_t s_u0_w;
+static volatile uint16_t s_u0_r;
+static volatile uint16_t s_u0_w;
 static uint32_t s_u0_drop;
 static bool s_log_async;
 
@@ -215,8 +215,8 @@ static void log_uart_flush_bounded(uint32_t max_ms) {
 #define DATA_TX_RING_SIZE 256u
 #define DATA_TX_RING_MASK (DATA_TX_RING_SIZE - 1u)
 static uint8_t s_u1_ring[DATA_TX_RING_SIZE];
-static uint16_t s_u1_r;
-static uint16_t s_u1_w;
+static volatile uint16_t s_u1_r;
+static volatile uint16_t s_u1_w;
 
 static inline void data_uart_tx_drain(void) {
     while (s_u1_r != s_u1_w && uart_is_writable(DATA_UART)) {
@@ -1677,14 +1677,75 @@ static void core0_slow_1ms(uint32_t now) {
     }
 }
 
-// ---------------- Core0: 無線1ms tick (CDC前後ダブルtud_taskで1ms遅延を撤去) ----------------
-static void poll_tick(uint32_t now) {
-    /* 先行pump: USBハードウェアFIFOに届いたCDC OUTパケットを即座に処理する。 */
-    usb_wired_pump();
-    core0_fast_service(now);
-    core0_slow_1ms(now);
-    /* 後行pump: 当tickで積んだCDC TX応答(PONG/HELLO_ACK/STATUS)を同tick内で即送出。 */
-    usb_wired_task(now);
+// ---------------- Core0: 無線イベント駆動ループ (BTstack 1ms/実2msタイマ依存を撤廃) ----------------
+// BTstack/CYW43は async_context_threadsafe_background (低優先度IRQ) で自律動作する。
+// 本ループはCore0メインスレッドで USB-CDC / Core1 UART1 / TXリングのイベントをロックフリー監視し、
+// イベント発生時および1ms境界のみ async_context ロック下で即時ポンプする。
+static inline bool wireless_has_fast_work(void) {
+    if (usb_cdc_has_work()) {
+        return true;
+    }
+    if (__atomic_load_n(&g_s.frames, __ATOMIC_ACQUIRE) != s_last_frames) {
+        return true;
+    }
+    if (__atomic_load_n(&g_s.ib_w, __ATOMIC_ACQUIRE) != g_s.ib_r) {
+        return true;
+    }
+    if (__atomic_load_n(&g_s.state_frames, __ATOMIC_ACQUIRE) != s_last_state_frames) {
+        return true;
+    }
+    if (__atomic_load_n(&g_s.kb_frames, __ATOMIC_ACQUIRE) != s_last_kb_frames) {
+        return true;
+    }
+    if (__atomic_load_n(&g_s.kb_clear_req, __ATOMIC_ACQUIRE) ||
+        __atomic_load_n(&g_s.baud_save_req, __ATOMIC_ACQUIRE) ||
+        __atomic_load_n(&g_s.baudx_reverted, __ATOMIC_ACQUIRE)) {
+        return true;
+    }
+    if (s_u1_r != s_u1_w && uart_is_writable(DATA_UART)) {
+        return true;
+    }
+    if (s_u0_r != s_u0_w && uart_is_writable(LOG_UART)) {
+        return true;
+    }
+    return false;
+}
+
+static void __not_in_flash_func(wireless_run_loop)(async_context_t *ctx) {
+    uint32_t ms_base_us = time_us_32();
+    uint32_t now_ms = to_ms_since_boot(get_absolute_time());
+    uint32_t last_ms = now_ms;
+    for (;;) {
+        uint32_t now_us = time_us_32();
+        uint32_t du = (uint32_t)(now_us - ms_base_us);
+        if (du >= 1000u) {
+            if (du >= 64000u) {
+                uint32_t add = du / 1000u;
+                ms_base_us += add * 1000u;
+                now_ms += add;
+            } else {
+                do {
+                    ms_base_us += 1000u;
+                    now_ms++;
+                    du -= 1000u;
+                } while (du >= 1000u);
+            }
+        }
+        bool tick_1ms = (now_ms != last_ms);
+        if (tick_1ms || wireless_has_fast_work()) {
+            async_context_acquire_lock_blocking(ctx);
+            usb_wired_pump();
+            core0_fast_service(now_ms);
+            if (tick_1ms) {
+                last_ms = now_ms;
+                core0_slow_1ms(now_ms);
+            }
+            usb_wired_pump();
+            async_context_release_lock(ctx);
+        } else {
+            tight_loop_contents();
+        }
+    }
 }
 // ---------------- Core0: report同期IMU handoff (main.c所有) ----------------
 // 0x30生成時に呼ぶ。pendingを1回だけ消費し、3スロット+最新値を返す。
@@ -1756,7 +1817,6 @@ static uint8_t pnp_service_buffer[200];
 
 static btstack_packet_callback_registration_t hci_events;
 static btstack_timer_source_t stats_timer;
-static btstack_timer_source_t usb_timer;
 static btstack_timer_source_t empty_timer;
 static btstack_timer_source_t reconnect_timer;
 
@@ -1859,12 +1919,6 @@ static void stats_print(void) {
 static void stats_handler(btstack_timer_source_t *ts) {
     stats_print();
     btstack_run_loop_set_timer(ts, 1000);
-    btstack_run_loop_add_timer(ts);
-}
-
-static void usb_handler(btstack_timer_source_t *ts) {
-    poll_tick(to_ms_since_boot(get_absolute_time()));
-    btstack_run_loop_set_timer(ts, 1);
     btstack_run_loop_add_timer(ts);
 }
 
@@ -2362,10 +2416,6 @@ int main(void) {
     btstack_run_loop_set_timer(&stats_timer, 1000);
     btstack_run_loop_add_timer(&stats_timer);
 
-    btstack_run_loop_set_timer_handler(&usb_timer, &usb_handler);
-    btstack_run_loop_set_timer(&usb_timer, 1);
-    btstack_run_loop_add_timer(&usb_timer);
-
     btstack_run_loop_set_timer_handler(&empty_timer, &empty_handler);
     btstack_run_loop_set_timer(&empty_timer, 100);
     btstack_run_loop_add_timer(&empty_timer);
@@ -2381,10 +2431,10 @@ int main(void) {
            (unsigned long)s_boot_baud);
 #endif
 
-    // 生存WDT 2s (spec §8)。usb tick (1ms) で更新。debug中は停止。
+    // 生存WDT 2s (spec §8)。wireless_run_loop 内の 1ms 処理で更新。debug中は停止。
     s_log_async = true;
     watchdog_enable(2000, 1);
-    btstack_run_loop_execute();
+    wireless_run_loop(cyw43_arch_async_context());
 
     while (1) tight_loop_contents();
     return 0;

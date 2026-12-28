@@ -1,5 +1,11 @@
 #include <stddef.h>
 #include <string.h>
+#ifdef PICO_ON_DEVICE
+#include "pico.h"
+#define BCON_CDC_FN(fn) __not_in_flash_func(fn)
+#else
+#define BCON_CDC_FN(fn) fn
+#endif
 #include "usb_cdc.h"
 
 /* TinyUSB CDC glue 実体。本ファイルのみ tusb.h を include してよい。
@@ -87,8 +93,8 @@ void usb_cdc_write_flush(void)
 #define CDC_LOG_LINE_MAX 280u
 
 static char s_log_ring[CDC_LOG_RING];
-static uint16_t s_log_r;
-static uint16_t s_log_w;
+static volatile uint16_t s_log_r;
+static volatile uint16_t s_log_w;
 static uint32_t s_log_drop;
 
 void usb_cdc_log_line(const char *s)
@@ -140,6 +146,7 @@ void usb_cdc_log_task(void)
         uint8_t dump[32];
         (void)tud_cdc_n_read(1u, dump, sizeof(dump));
     }
+    bool wrote = false;
     while (s_log_r != s_log_w) {
         uint32_t avail = tud_cdc_n_write_available(1u);
         uint16_t idx = (uint16_t)(s_log_r & CDC_LOG_MASK);
@@ -160,6 +167,26 @@ void usb_cdc_log_task(void)
             break;
         }
         s_log_r = (uint16_t)(s_log_r + put);
+        wrote = true;
     }
-    (void)tud_cdc_n_write_flush(1u);
+    if (wrote) {
+        (void)tud_cdc_n_write_flush(1u);
+    }
+}
+
+bool BCON_CDC_FN(usb_cdc_has_work)(void)
+{
+    if (tud_task_event_ready()) {
+        return true;
+    }
+    if (!usb_cdc_is_wired_profile() && tud_ready()) {
+        if (tud_cdc_n_available(0u) > 0u) {
+            return true;
+        }
+        if (s_log_r != s_log_w && tud_cdc_n_ready(1u) &&
+            tud_cdc_n_write_available(1u) > 0u) {
+            return true;
+        }
+    }
+    return false;
 }
