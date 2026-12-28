@@ -28,6 +28,7 @@
 | 4.16 | 2026-11-21 | UART探索後のBAUD_SET判定を起動時の内部値ではなく実速度に統一。起動時1Mbpsから115200bpsへ探索確定すると、1Mbps要求を変更不要として捨てていた問題を修正。フレーム・PROTO_VER=4不変、FW_MINOR=17。 |
 | 4.17 | 2026-11-22 | WIRED_MODEの正常受付時に即時STATUS ACKを追加。周期STATUS直後の変更で、再起動が先に起きてPCが失敗と誤認する問題を修正。フレーム・PROTO_VER=4不変、FW_MINOR=18。 |
 | 4.18 | 2026-12-01 | IMU_SAMPLEを0x30 report同期で一回消費する。3件は順序維持、3件未満は不足gyroを0補完、4件以上は古いgyroをslot0へ合計し最新2件をslot1/2へ保持する。新着なしのgyro再生と100ms超の未消費動作再生を防止。フレーム形状不変のため PROTO_VER=4・FW_MINOR=18据置。 |
+| 4.19 | 2026-12-28 | 有線・無線のイベント駆動ループ化、有線適応型JIT 0x30パッキング、UART0/1非ブロッキングTXリング、無線full mode定期15ms統一＋IMU非ストリーミング時の即時送信（`time_us_32()` 3msガード＋`s_input_dirty`リトライ）、共有単調5msタイマ `switch_timer_t`、IMU 36B直接パック（`usb_pack_imu36`）。フレーム形状不変・PROTO_VER=4維持・FW_MINOR=19。 |
 
 > フィールド追加・意味変更時は必ず本表と `PROTO_VER` を更新する。
 
@@ -368,7 +369,7 @@ Off  Field  Size  説明
     int16飽和分は次スロットへ繰り越す。3スロットに収まらない分はラップさせず捨てる。
   - 新着0件の0x30: gyro=0・accel最新。前回消費したスロットを再生しない。
 * 無線（BT）時はUSB-CDC輸送（§2.1）で同じ `T_IMU_SAMPLE` を受ける。BT 0x30への反映は
-  §12.4、生成・role変換・`0x41`換算はUSB 0x30と同一実装（`usb_build_30_report`）を共有する。
+  §12.4、IMU 36B生成・role変換・`0x41`換算はUSB 0x30と同一実装（`usb_pack_imu36`）を共有する。
 * 帯域：17B×200Hz=3.4KB/s（1Mbpsの3%未満）。STATEと合わせても余裕がある。
 * timeout: 新着0件の0x30ではgyro=0（前回スロットを再生しない）。未消費サンプルは
   0x30が100ms来ない場合に破棄する（遅延レポートで古い動きを再生しない。100ms以内の
@@ -678,16 +679,14 @@ BT（`reply_spi`、`src/bt/hid.c`）:
 （3試料x12B = accXYZ LE16 + gyroXYZ LE16）。HID記述子の 0x30 本体48Bと一致する。
 `0x40` の値が0・未受信の間は従来通り **14B**（`A1 30 timer 80 btn3 stick6 08`）。
 
-- IMU 36B の生成は USB 0x30 と同一実装（`usb_build_30_report`。`src/usb/usb_hid.c`）。
+- IMU 36B の生成は USB 0x30 と同一実装（`usb_pack_imu36`。`src/usb/usb_hid.c`）。
   role変換（role2 の Rx(180°)=Y/Z反転。§12.1）・`0x41` 感度換算・未受信時の静止値
   （ProCon=静止1g・Joy役=36Bゼロ）はUSBとバイト一致する。BT側に複製を持たない
   （`src/bt/hid_pack.c` は A1/30/12Bの組み立てとIMU 36Bの貼付のみ）。
   サンプル消費もUSB 0x30と同じくreport同期で、0x30を組む時に前回以降の未消費分を
   1回だけ `bcon_imu_take3()` で取り出す。0x21応答はIMUを持たないため消費しない。
-- 送信周期：full mode は IMU有効 15ms・無効 7ms。ペア前（full mode 前）は 100ms の空
-  `A1 00` のまま。
-- `timer`（0x30 `[2]`・0x21 `[2]`）は5ms刻み（`ms/5`）。USB側 `usb_wired_timer_now` と同値で、
-  15ms周期ではレポート毎に +3 進む。
+- 送信周期：full mode の定期送信は 15ms 統一（BTstack タイマ実測 ~16.5ms）。PC から `T_IMU_SAMPLE` を実受信中のみ 15ms 固定、非ストリーミング時は入力変化で即送信（実入力同士は `time_us_32()` による最小 3ms ガード＋`s_input_dirty` リトライ）。ペア前（full mode 前）は 100ms の空 `A1 00` のまま。
+- `timer`（0x30 `[2]`・0x21 `[2]`）は共有単調 5ms タイマ（`src/proto/switch_timer.h` の `switch_timer_t`。通常間隔は厳密 5.000ms/tick、5ms 未満の連続送出は同値重複・逆行防止のため +1）。15ms 周期ではレポート毎に +3 進む。
 - `0x41`（IMU感度）はUSBと保持値を共有する（`usb_imu_set_sensitivity`）。ACK形は従来と同じ
   `0x80 0x41` で、role2 の 0x30 換算に効く（既定 3/0 は恒等）。
 - timeout は §5.13 のまま：100ms で gyro→0（3スロットにも適用）、500ms で静止値。

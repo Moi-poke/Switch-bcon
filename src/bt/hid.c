@@ -30,8 +30,9 @@ extern bool bcon_imu_streaming;
 /* IMU 0x30 の構成ログは接続ごとに各1回だけ出す (0x40再enableで再ログしない)。 */
 static bool s_imu_report_logged;
 static bool s_imu_fallback_logged;
-/* 実入力変化由来の0x30送信時刻のみを追う (定期heartbeat送信と分離)。 */
-static uint32_t s_last_input_sent_ms;
+/* 実入力変化由来の0x30送信時刻のみを追う (定期heartbeat送信と分離)。
+ * time_us_32() 単一クロックで比較し、now_ms との位相ズレによるアンダーフローを防ぐ。 */
+static uint32_t s_last_input_sent_us;
 static bool s_input_sent_ever;
 static bool s_input_dirty;
 static bool s_input_send_pending;
@@ -141,7 +142,7 @@ void probe_hid_reset(void)
     probe_btn_press_count = 0u;
     s_imu_report_logged = false;
     s_imu_fallback_logged = false;
-    s_last_input_sent_ms = 0u;
+    s_last_input_sent_us = 0u;
     s_input_sent_ever = false;
     s_input_dirty = false;
     s_input_send_pending = false;
@@ -159,10 +160,12 @@ void probe_request_send(void)
 
 static void request_input_send_if_ready(uint32_t now_ms)
 {
+    (void)now_ms;
     if (probe_send_now_wanted) {
         return;
     }
-    if (!s_input_sent_ever || (uint32_t)(now_ms - s_last_input_sent_ms) >= 3u) {
+    if (!s_input_sent_ever ||
+        (uint32_t)(time_us_32() - s_last_input_sent_us) >= 3000u) {
         s_input_dirty = false;
         s_input_send_pending = true;
         hid_device_request_can_send_now_event(probe_hid_cid);
@@ -248,6 +251,11 @@ void probe_can_send_now(void)
                                           reply_len);
         probe_reply_sent++;
         reply_len = 0u;
+        if (s_input_send_pending) {
+            /* 0x21応答が先に送信枠を消費したため、保留入力を次tickで再送する。 */
+            s_input_dirty = true;
+            s_input_send_pending = false;
+        }
     } else if (probe_full_mode) {
         int16_t imu[IMU3_AXES] = {0};
         int16_t imu3[IMU3_SLOTS][IMU3_AXES] = {{0}};
@@ -276,7 +284,7 @@ void probe_can_send_now(void)
         }
         hid_device_send_interrupt_message(probe_hid_cid, f, len);
         if (s_input_send_pending) {
-            s_last_input_sent_ms = btstack_run_loop_get_time_ms();
+            s_last_input_sent_us = time_us_32();
             s_input_sent_ever = true;
             s_input_send_pending = false;
         }

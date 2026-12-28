@@ -499,12 +499,12 @@ void __not_in_flash_func(usb_wired_task_us)(uint32_t now_us, uint32_t now_ms)
         bool imu_pace = (bcon_wired_imu && bcon_imu_streaming);
         if (s_in0_done_seen) {
             /* tud_task()内でs_in0_done_usが更新されるため、必ずtud_task()後の現在時刻で
-             * 符号付き差分比較する。適応型JITにより、ホスト実周期(PC 1/4/8ms・Switch 8ms)
+             * 符号なし差分比較する。適応型JITにより、ホスト実周期(PC 1/4/8ms・Switch 8ms)
              * の直前で最新姿勢を装填する。 */
-            int32_t elapsed_us = (int32_t)(time_us_32() - s_in0_done_us);
-            int32_t jit_us = imu_pace
-                ? (int32_t)USB_WIRED_JIT_IMU_US
-                : (int32_t)jit_fast_wait_us(s_host_period_us);
+            uint32_t elapsed_us = (uint32_t)(time_us_32() - s_in0_done_us);
+            uint32_t jit_us = imu_pace
+                ? (uint32_t)USB_WIRED_JIT_IMU_US
+                : jit_fast_wait_us(s_host_period_us);
             if (elapsed_us < jit_us) {
                 return;
             }
@@ -846,6 +846,7 @@ void tud_hid_set_protocol_cb(uint8_t instance, uint8_t protocol)
 void tud_mount_cb(void)
 {
     wired_stats.mount++;
+    jit_state_reset();
     kb_queue_reset(); /* mount後の初回は現在値を送る */
     probe_line("MMOUNT");
 }
@@ -883,6 +884,7 @@ void tud_sof_cb(uint32_t frame_count)
 void tud_suspend_cb(bool remote_wakeup_en)
 {
     (void)remote_wakeup_en;
+    jit_state_reset();
     wired_stats.susp++;
 }
 

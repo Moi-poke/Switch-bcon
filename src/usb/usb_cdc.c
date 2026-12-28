@@ -183,7 +183,7 @@ bool BCON_CDC_FN(usb_cdc_has_work)(void)
         if (tud_cdc_n_available(0u) > 0u) {
             return true;
         }
-        if (s_log_r != s_log_w && tud_cdc_n_ready(1u) &&
+        if (s_log_r != s_log_w && usb_cdc_log_ready() &&
             tud_cdc_n_write_available(1u) > 0u) {
             return true;
         }

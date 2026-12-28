@@ -592,12 +592,22 @@ static void cdc_frame_cb(uint8_t type, const uint8_t *p, uint8_t len,
 static pokecon_linebuf_t s_pokelb;
 
 static void pokecon_drain_byte(uint8_t b) {
-    ctrl_state_t ns;
-    pokecon_rc_t rc;
+    ctrl_state_t ns = {0};
+    pokecon_rc_t rc = POKE_IGNORE;
     bool done;
-    if (b != (uint8_t)'\n') {
+    if (b != (uint8_t)'\n' && b != (uint8_t)'\r') {
         /* 改行以外はバッファ格納のみでmutex不要 (1B毎のロック競合を排除)。 */
-        (void)pokecon_linebuf_feed(&s_pokelb, (char)b, &ns, &rc);
+        done = pokecon_linebuf_feed(&s_pokelb, (char)b, &ns, &rc);
+        if (!done) {
+            return;
+        }
+        mutex_enter_blocking(&g_m);
+        if (g_s.crc_err < 0xFFFFu) {
+            g_s.crc_err++;
+        }
+        __atomic_store_n(&g_s.frames, g_s.frames + 1u, __ATOMIC_RELEASE);
+        mutex_exit(&g_m);
+        __sev();
         return;
     }
     mutex_enter_blocking(&g_m);
@@ -1713,8 +1723,9 @@ static inline bool wireless_has_fast_work(void) {
 }
 
 static void __not_in_flash_func(wireless_run_loop)(async_context_t *ctx) {
-    uint32_t ms_base_us = time_us_32();
-    uint32_t now_ms = to_ms_since_boot(get_absolute_time());
+    uint64_t t0_us = to_us_since_boot(get_absolute_time());
+    uint32_t now_ms = (uint32_t)(t0_us / 1000u);
+    uint32_t ms_base_us = (uint32_t)(t0_us - (t0_us % 1000u));
     uint32_t last_ms = now_ms;
     for (;;) {
         uint32_t now_us = time_us_32();
@@ -2148,8 +2159,9 @@ static void packet_handler(uint8_t packet_type, uint16_t channel,
 // CYW43給電中はSwitch 2ドックがUSB列挙しない実測のため、有線時は
 // 無線一式を上げない。無線への切替は再起動適用。
 static void __not_in_flash_func(wired_run_loop)(void) {
-    uint32_t ms_base_us = time_us_32();
-    uint32_t now_ms = to_ms_since_boot(get_absolute_time());
+    uint64_t t0_us = to_us_since_boot(get_absolute_time());
+    uint32_t now_ms = (uint32_t)(t0_us / 1000u);
+    uint32_t ms_base_us = (uint32_t)(t0_us - (t0_us % 1000u));
     uint32_t last_ms = now_ms;
     uint32_t last_log = now_ms;
     for (;;) {

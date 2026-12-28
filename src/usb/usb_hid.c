@@ -304,14 +304,14 @@ static inline int16_t clamp_i16(int32_t scaled)
 static inline int16_t imu_scale_gyro(int32_t v, uint8_t sel)
 {
     uint8_t sh = (uint8_t)(3u - (sel & 3u));
-    return clamp_i16(v << sh);
+    return clamp_i16(v * (1 << sh));
 }
 
 static inline int16_t imu_scale_accel(int32_t v, uint8_t sel)
 {
     switch (sel & 3u) {
-        case 1u: return clamp_i16(v << 1);
-        case 2u: return clamp_i16(v << 2);
+        case 1u: return clamp_i16(v * 2);
+        case 2u: return clamp_i16(v * 4);
         case 3u: return (int16_t)(v / 2); /* C99 trunc toward 0 (2-insn on ARM) */
         default: return clamp_i16(v);
     }
