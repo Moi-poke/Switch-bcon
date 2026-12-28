@@ -17,27 +17,27 @@ bool usb_cdc_is_wired_profile(void) { return s_wired_profile; }
 
 /* ---- data CDC (itf 0) ---- */
 
+uint32_t usb_cdc_read_bytes(uint8_t *rx_out, uint32_t max_len)
+{
+    if (rx_out == NULL || max_len == 0u || !tud_ready()) {
+        return 0u;
+    }
+    uint32_t avail = tud_cdc_n_available(0u);
+    if (avail == 0u) {
+        return 0u;
+    }
+    if (avail > max_len) {
+        avail = max_len;
+    }
+    return tud_cdc_n_read(0u, rx_out, avail);
+}
+
 void usb_cdc_task_poll(uint8_t *rx_out, int *rx_n)
 {
     if (rx_n == NULL) {
         return;
     }
-    *rx_n = 0;
-    if (rx_out == NULL) {
-        return;
-    }
-    if (!tud_ready()) {
-        return;
-    }
-    uint32_t avail = tud_cdc_n_available(0u);
-    if (avail == 0) {
-        return;
-    }
-    if (avail > 64) {
-        avail = 64;
-    }
-    uint32_t n = tud_cdc_n_read(0u, rx_out, avail);
-    *rx_n = (int)n;
+    *rx_n = (int)usb_cdc_read_bytes(rx_out, 64u);
 }
 
 bool usb_cdc_connected(void)
@@ -84,7 +84,7 @@ void usb_cdc_write_flush(void)
 
 #define CDC_LOG_RING 2048u
 #define CDC_LOG_MASK (CDC_LOG_RING - 1u)
-#define CDC_LOG_LINE_MAX 200u
+#define CDC_LOG_LINE_MAX 280u
 
 static char s_log_ring[CDC_LOG_RING];
 static uint16_t s_log_r;

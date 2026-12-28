@@ -15,6 +15,8 @@ extern "C" {
 
 void usb_wired_init(void);
 void usb_wired_task(uint32_t now_ms);
+/* マイクロ秒精度・JITパック対応のイベント駆動タスク (wired_loop用)。 */
+void usb_wired_task_us(uint32_t now_us, uint32_t now_ms);
 /* TinyUSB のポンプ単体。BTstack のタイマ外から呼ぶための窓口。 */
 void usb_wired_pump(void);
 /* ホストに再列挙させる (pull-up の off/on)。 */
@@ -84,8 +86,14 @@ typedef struct {
     bool kb_proto_seen;
     /* キュー満杯で捨てた遷移数 (末尾追加)。 */
     uint32_t kb_drop;
+    /* IF0 (ProCon) IN 転送完了のポーリング間隔実測 (末尾追加)。 */
+    uint32_t in0_done_n;
+    uint32_t in0_dt_min_us;
+    uint32_t in0_dt_max_us;
+    uint32_t in0_dt_last_us;
 } usb_wired_stats_t;
 void usb_wired_get_stats(usb_wired_stats_t *st);
+void usb_wired_reset_poll_stats(void);
 
 #ifdef __cplusplus
 }

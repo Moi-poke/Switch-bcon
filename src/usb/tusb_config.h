@@ -54,8 +54,8 @@ extern "C" {
  * 無線CDC profileは data(itf0/1) + log(itf2/3) の2系統。
  * 有線HID-only時の41B/203Bバイト同一は記述子側のstatic_assertが担保する。 */
 #define CFG_TUD_CDC 2
-#define CFG_TUD_CDC_RX_BUFSIZE 64
-#define CFG_TUD_CDC_TX_BUFSIZE 64
+#define CFG_TUD_CDC_RX_BUFSIZE 512
+#define CFG_TUD_CDC_TX_BUFSIZE 512
 #define CFG_TUD_CDC_EP_BUFSIZE 64
 #define CFG_TUD_MSC 0
 /* 有線profileはHID 2インスタンス (instance0=ProCon・instance1=HID keyboard/

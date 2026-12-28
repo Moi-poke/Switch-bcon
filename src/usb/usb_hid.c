@@ -286,17 +286,12 @@ void usb_imu_get_sensitivity(uint8_t *gyro_sel, uint8_t *accel_sel)
     }
 }
 
-/* レンジ選択 index → 実レンジ (dekuNukem subcommand 0x41)。 */
-static const uint16_t k_gyro_dps[4] = { 250u, 500u, 1000u, 2000u };
-static const uint16_t k_accel_g[4] = { 8u, 4u, 2u, 16u };
-
 /* PC側生値の前提レンジ (±2000dps/±8G) を、要求レンジRの生値へ換算する。
- * raw_R = raw_base * base / R (レンジが狭いほど1LSBが細かく、同じ角速度で
- * 生値は大きくなる)。int16へ飽和。 */
-static int16_t imu_scale_value(int32_t v, uint8_t sel, const uint16_t *ranges,
-                               uint16_t base)
+ * レンジ比はすべて 2 のべき乗のため除算なしでシフト換算し int16 へ飽和。
+ * gyro_sel: 0=250(x8), 1=500(x4), 2=1000(x2), 3=2000(x1)
+ * accel_sel: 0=8G(x1), 1=4G(x2), 2=2G(x4), 3=16G(/2) */
+static inline int16_t clamp_i16(int32_t scaled)
 {
-    int32_t scaled = (v * (int32_t)base) / (int32_t)ranges[sel & 3u];
     if (scaled > 32767) {
         return 32767;
     }
@@ -304,6 +299,22 @@ static int16_t imu_scale_value(int32_t v, uint8_t sel, const uint16_t *ranges,
         return -32768;
     }
     return (int16_t)scaled;
+}
+
+static inline int16_t imu_scale_gyro(int32_t v, uint8_t sel)
+{
+    uint8_t sh = (uint8_t)(3u - (sel & 3u));
+    return clamp_i16(v << sh);
+}
+
+static inline int16_t imu_scale_accel(int32_t v, uint8_t sel)
+{
+    switch (sel & 3u) {
+        case 1u: return clamp_i16(v << 1);
+        case 2u: return clamp_i16(v << 2);
+        case 3u: return (int16_t)(v / 2); /* C99 trunc toward 0 (2-insn on ARM) */
+        default: return clamp_i16(v);
+    }
 }
 
 /* Joy-R (role2) の軸変換: Rx(180°) = Y,Z反転 (加速度・ジャイロとも同順)。
@@ -318,15 +329,68 @@ static int16_t imu_scale_value(int32_t v, uint8_t sel, const uint16_t *ranges,
 static const bool k_joy_negate_axis[6] = {false, true,  true,
                                           false, true,  true};
 
-int usb_build_30_report(const usb_sub_ctx_t *ctx, uint8_t out64[64])
+void usb_pack_imu36(uint8_t out36[36], uint8_t role, bool imu_valid,
+                    const int16_t imu[6], bool imu3_valid,
+                    const int16_t imu3[3][6])
 {
     int k;
+    role = (role <= 2u) ? role : 0u;
+    if (imu_valid) {
+        if (role != 2u) {
+            /* Fast path (ProCon / Joy-L): little-endian int16 copy directly. */
+            for (k = 0; k < 3; k++) {
+                const int16_t *src = imu3_valid ? imu3[k] : imu;
+                int base = k * 12;
+                int j;
+                for (j = 0; j < 6; j++) {
+                    uint16_t u = (uint16_t)src[j];
+                    out36[base + j * 2] = (uint8_t)(u & 0xFFu);
+                    out36[base + j * 2 + 1] = (uint8_t)((u >> 8) & 0xFFu);
+                }
+            }
+            return;
+        }
+        for (k = 0; k < 3; k++) {
+            int base = k * 12;
+            int j;
+            const int16_t *src = imu3_valid ? imu3[k] : imu;
+            for (j = 0; j < 6; j++) {
+                int32_t v = (int32_t)src[j];
+                int16_t out_v;
+                if (k_joy_negate_axis[j]) {
+                    v = -v;
+                }
+                if (j >= 3) {
+                    out_v = imu_scale_gyro(v, s_imu_gyro_sel);
+                } else {
+                    out_v = imu_scale_accel(v, s_imu_accel_sel);
+                }
+                {
+                    uint16_t u = (uint16_t)out_v;
+                    out36[base + j * 2] = (uint8_t)(u & 0xFFu);
+                    out36[base + j * 2 + 1] = (uint8_t)((u >> 8) & 0xFFu);
+                }
+            }
+        }
+        return;
+    }
+    memset(out36, 0, 36u);
+    /* 無効時の既定: ProCon=静止1g、Joy=ゼロ。 */
+    if (role != 0u) {
+        return;
+    }
+    for (k = 0; k < 3; k++) {
+        out36[k * 12 + 5] = 0x10u;
+    }
+}
+
+int usb_build_30_report(const usb_sub_ctx_t *ctx, uint8_t out64[64])
+{
     uint8_t role;
     if (ctx == NULL || out64 == NULL) {
         return 0;
     }
     role = (ctx->role <= 2u) ? ctx->role : 0u;
-    memset(out64, 0, 64);
     out64[0] = 0x30u;
     usb_pack_controller_data(&out64[1], ctx);
     /* Joy 0x30 の vib [12] は 0x00 [PABot-ref] (ProCon は pack 済み 0x09)。
@@ -334,75 +398,18 @@ int usb_build_30_report(const usb_sub_ctx_t *ctx, uint8_t out64[64])
     if (role != 0u) {
         out64[12] = 0x00u;
     }
-    /* IMU 36B (3 試料 x 12B = accXYZ LE16 + gyroXYZ LE16)。
-     * 無効時の既定: ProCon は静止時 1g (X/Y=0・Z=0x1000=4096。
-     * 純正実測 Z≒4104 (2026-10-17 probe-procon.json)。旧0x4000=4g は
-     * 異常値として Switch に無視される。全ゼロ + 0x40 IMU-enable ACK は
-     * 矛盾のため host fault 検出の恐れ)。Joy はゼロ [PABot-ref]。
-     * 報告長・形状は不変 (ID + 12B ControllerData + 36B IMU + 15B 埋め)。 */
+    memset(&out64[49], 0, 15u);
+    /* IMU 36B (3 試料 x 12B = accXYZ LE16 + gyroXYZ LE16)。 */
 #if IMU_DUMMY
-    /* Phase 0 実験: 0x40/0x03有効のときダミー生成器を使う (role共通)。
-     * IMU_DUMMY=0 では下の既定ループと同一 (構造は変えない)。 */
+    /* Phase 0 実験: 0x40/0x03有効のときダミー生成器を使う (role共通)。 */
     if (imu_dummy_active()) {
+        memset(&out64[13], 0, 36u);
         imu_dummy_fill(&out64[13], ctx->now_ms);
         return 64;
     }
 #endif
-    /* PC由来IMU (§5.13): report同期バッファから取り出した3スロットを
-     * そのまま載せる (呼出側 main.c の bcon_imu_take3() が前回0x30以降の
-     * サンプルを消費済み)。imu3_valid=false は従来の最新1件複製。
-     * 無効時は下の静止値。
-     * Joy-R (role2) は実機の IMU 極性が ProCon と 180° 違う（平坦時に
-     * Z=-1g）ため、送出時に Y,Z を反転する (k_joy_negate_axis)。
-     * 0x41 のレンジ換算は符号反転後の値に、軸ごとに適用する。
-     * role0/1 は恒等。 */
-    if (ctx->imu_valid) {
-        for (k = 0; k < 3; k++) {
-            int base = 13 + k * 12;
-            int j;
-            const int16_t *src = ctx->imu3_valid ? ctx->imu3[k] : ctx->imu;
-            for (j = 0; j < 6; j++) {
-                int32_t v = (int32_t)src[j];
-                int16_t out_v;
-                if (role == 2u) {
-                    /* 0x41 の要求レンジへ換算 (±2000dps/±8G 前提の生値)。 */
-                    if (k_joy_negate_axis[j]) {
-                        v = -v;
-                    }
-                    if (j >= 3) {
-                        out_v = imu_scale_value(v, s_imu_gyro_sel, k_gyro_dps, 2000u);
-                    } else {
-                        out_v = imu_scale_value(v, s_imu_accel_sel, k_accel_g, 8u);
-                    }
-                } else if (v > 32767) {
-                    out_v = 32767;
-                } else if (v < -32768) {
-                    out_v = -32768;
-                } else {
-                    out_v = (int16_t)v;
-                }
-                {
-                    uint16_t u = (uint16_t)out_v;
-                    out64[base + j * 2] = (uint8_t)(u & 0xFFu);
-                    out64[base + j * 2 + 1] = (uint8_t)((u >> 8) & 0xFFu);
-                }
-            }
-        }
-        return 64;
-    }
-    /* 無効時の既定: ProCon=静止1g、Joy=ゼロ。memset済みのため Joy は何もしない。 */
-    if (role != 0u) {
-        return 64;
-    }
-    for (k = 0; k < 3; k++) {
-        int base = 13 + k * 12;
-        out64[base + 0] = 0x00u;
-        out64[base + 1] = 0x00u;
-        out64[base + 2] = 0x00u;
-        out64[base + 3] = 0x00u;
-        out64[base + 4] = 0x00u;
-        out64[base + 5] = 0x10u;
-    }
+    usb_pack_imu36(&out64[13], role, ctx->imu_valid, ctx->imu,
+                   ctx->imu3_valid, ctx->imu3);
     return 64;
 }
 

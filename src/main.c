@@ -143,6 +143,8 @@ uint16_t bcon_lx = 0x800u, bcon_ly = 0x800u, bcon_rx = 0x800u, bcon_ry = 0x800u;
 uint8_t bcon_mac[6]; // 応答順 (初期化で反転済み。BT addrと同一機器)
 // 有線USB側の0x40 IMU有効化受信 (usb_wired.cが設定。PLAYER_INFO bit0へOR)。
 bool bcon_wired_imu;
+// PCからT_IMU_SAMPLEをアクティブに受信中か (500ms無受信の静止ラッチでfalse)。
+bool bcon_imu_streaming;
 
 // ---- RUMBLE受信 (BT 0x10復号amp保持。変化時のみRUMBLE frameでPCへ転送) ----
 uint32_t bcon_usb_rumble_n;
@@ -180,13 +182,84 @@ static bool s_wdt_recovered;
 static bool s_bt_init; // BTstack初期化済み (無線起動時のみtrue)
 static uint32_t s_reboot_at; // 0以外は指定msでwatchdog reboot (WIRED切替適用)
 static uint32_t s_bootsel_at; // 0以外は指定msでreset_usb_boot (開発用BOOTSEL)
+static uint32_t s_cdc_rx_frames; // Core0-local CDC受理カウンタ (mutex不要判定用)
 
-// bt_compat.h (probe_line) の実体。UART0 printf ＋ 無線時は log CDC へも写す。
-void probe_line(const char *s) {
-    if (s != NULL) {
-        printf("%s\n", s);
-        usb_cdc_log_line(s);
+// ---- Core0 非ブロッキング UART0 ログリング (毎秒~33ms停止を完全排除) ----
+// 起動前 (s_log_async=false) は従来通り同期printf、ループ突入後はリングへ積み
+// PL011 TX FIFOの空き分だけ非ブロッキングで排出する。
+#define LOG_RING_SIZE 2048u
+#define LOG_RING_MASK (LOG_RING_SIZE - 1u)
+static char s_u0_ring[LOG_RING_SIZE];
+static uint16_t s_u0_r;
+static uint16_t s_u0_w;
+static uint32_t s_u0_drop;
+static bool s_log_async;
+
+static inline void log_uart_drain(void) {
+    while (s_u0_r != s_u0_w && uart_is_writable(LOG_UART)) {
+        uart_get_hw(LOG_UART)->dr = (uint8_t)s_u0_ring[s_u0_r & LOG_RING_MASK];
+        s_u0_r++;
     }
+}
+
+static void log_uart_flush_bounded(uint32_t max_ms) {
+    uint32_t t0 = time_us_32();
+    uint32_t lim_us = max_ms * 1000u;
+    while (s_u0_r != s_u0_w && (uint32_t)(time_us_32() - t0) < lim_us) {
+        log_uart_drain();
+        tight_loop_contents();
+    }
+}
+
+// ---- Core0 非ブロッキング UART1 TXリング (115200bps/バースト時のCore0停止排除) ----
+#define DATA_TX_RING_SIZE 256u
+#define DATA_TX_RING_MASK (DATA_TX_RING_SIZE - 1u)
+static uint8_t s_u1_ring[DATA_TX_RING_SIZE];
+static uint16_t s_u1_r;
+static uint16_t s_u1_w;
+
+static inline void data_uart_tx_drain(void) {
+    while (s_u1_r != s_u1_w && uart_is_writable(DATA_UART)) {
+        uart_get_hw(DATA_UART)->dr = s_u1_ring[s_u1_r & DATA_TX_RING_MASK];
+        s_u1_r++;
+    }
+}
+
+static void data_uart_tx_flush_bounded(uint32_t max_ms) {
+    uint32_t t0 = time_us_32();
+    uint32_t lim_us = max_ms * 1000u;
+    while (s_u1_r != s_u1_w && (uint32_t)(time_us_32() - t0) < lim_us) {
+        data_uart_tx_drain();
+        tight_loop_contents();
+    }
+}
+
+// bt_compat.h (probe_line) の実体。通常動作時は非ブロッキングUART0リング＋無線log CDCへ。
+void probe_line(const char *s) {
+    if (s == NULL) {
+        return;
+    }
+    if (!s_log_async) {
+        printf("%s\n", s);
+    } else {
+        size_t n = strlen(s);
+        uint16_t used = (uint16_t)(s_u0_w - s_u0_r);
+        if ((uint32_t)used + (uint32_t)n + 2u <= LOG_RING_SIZE) {
+            size_t i;
+            for (i = 0u; i < n; i++) {
+                s_u0_ring[s_u0_w & LOG_RING_MASK] = s[i];
+                s_u0_w++;
+            }
+            s_u0_ring[s_u0_w & LOG_RING_MASK] = '\r';
+            s_u0_w++;
+            s_u0_ring[s_u0_w & LOG_RING_MASK] = '\n';
+            s_u0_w++;
+            log_uart_drain();
+        } else {
+            s_u0_drop++;
+        }
+    }
+    usb_cdc_log_line(s);
 }
 
 // ---- Fault可視化 ----
@@ -274,8 +347,7 @@ static parser_t s_parser;
 
 // ---- baud hunt (B-0) のCore1側状態。非ブロッキング遷移のみ (WDT安全) ----
 #define HUNT_DWELL_MS 150u // spec §1: 各slot 150ms試聴
-#define BREAK_LOW_MS 20u // re-hunt要求BREAKの判定閾値 (通常traffic最長lowの
-                          // 約78us@115200に対し十分なマージン)
+#define BREAK_LOW_US 20000u // re-hunt要求BREAKの判定閾値 (20ms)
 typedef struct {
     uint8_t slots[BAUD_N];
     uint8_t nslots;
@@ -286,8 +358,8 @@ typedef struct {
     uint16_t drop_base; // gap検出用 (err_drop baseline)
     bool locked;
     bool armed; // selftest合成frameをlock計数から外す錠 (init後にtrue)
-    uint32_t brk_low_since; // RX-low継続の起点 (BREAK検出用)
-    bool brk_fired;         // 現low-episodeで発火済み (再発火防止)
+    uint32_t brk_low_since_us; // RX-low継続の起点 (BREAK検出用、time_us_32)
+    bool brk_fired;            // 現low-episodeで発火済み (再発火防止)
 } hunt_t;
 static hunt_t s_hunt;
 
@@ -300,12 +372,13 @@ static baudx_t s_baudx;
 // 欠番判定の基準を捨てる (起動時の偽ERR_SEQ_GAP対策)。200msの中立解放より
 // 長く取り、セッション内の短い途切れでは欠番検出を残す。
 #define SEQ_RESYNC_IDLE_MS 1000u
-static uint32_t s_rx_last_ms; // 直近の有効frame受理時刻
+#define SEQ_RESYNC_IDLE_US 1000000u
+static uint32_t s_rx_last_us; // 直近の有効frame受理時刻 (time_us_32)
 static bool s_rx_seen;        // 前回の再同期以降に有効frameを受理したか
 
 // g_m保持中に呼ぶ。IMU_SAMPLE LEN=12 を6xint16へ展開し、0x30生成時に
 // 1回だけ消費されるreport同期バッファへ積む (§5.13)。
-static void imu_apply_locked(const uint8_t *p) {
+static inline void imu_apply_locked(const uint8_t *p) {
     int16_t sample[IMU3_AXES];
     int k;
     for (k = 0; k < IMU3_AXES; k++) {
@@ -314,49 +387,49 @@ static void imu_apply_locked(const uint8_t *p) {
     imu3_push(&g_s.imu_pending, sample);
 }
 
-static void bcon_frame_cb(uint8_t type, const uint8_t *p, uint8_t len,
-                          uint8_t seq, void *user) {
+// g_m保持中に呼ぶ。hunt確定/BREAK時のUART路inbox掃除 (CDC路温存)。
+// noinlineにしてbcon_frame_cbの毎フレーム288Bスタック確保を防ぐ。
+static __attribute__((noinline)) void purge_uart_inbox_locked(bool enqueue_status_req) {
+    ib_msg_t keep[IB_N];
+    uint8_t rr = g_s.ib_r, ww = g_s.ib_w, n = 0u, k;
+    while (rr != ww) {
+        if (g_s.ib[rr].tr == (uint8_t)TR_CDC) {
+            keep[n] = g_s.ib[rr];
+            n++;
+        }
+        rr = (uint8_t)((rr + 1u) % IB_N);
+    }
+    for (k = 0u; k < n; k++) {
+        g_s.ib[k] = keep[k];
+    }
+    g_s.ib_r = 0u;
+    g_s.ib_w = n;
+    if (enqueue_status_req && (uint8_t)((n + 1u) % IB_N) != g_s.ib_r) {
+        ib_msg_t *m = &g_s.ib[n];
+        m->type = T_STATUS_REQ;
+        m->len = 0u;
+        m->seq = 0u;
+        m->tr = (uint8_t)TR_UART;
+        g_s.ib_w = (uint8_t)((n + 1u) % IB_N);
+    }
+}
+
+static void __not_in_flash_func(bcon_frame_cb)(uint8_t type, const uint8_t *p,
+                                               uint8_t len, uint8_t seq,
+                                               void *user) {
     (void)user;
-    s_rx_last_ms = to_ms_since_boot(get_absolute_time());
+    s_rx_last_us = time_us_32();
     s_rx_seen = true;
     mutex_enter_blocking(&g_m);
     if (!g_s.baud_locked && s_hunt.armed) {
         // hunt中 (B-0): 有効frame 2連続で確定。確定前のinboxは未確定baudの
         // 産物のため捨てる (selftest直後のpurgeと同義)。
         if (baud_lock_feed(&s_hunt.lock, true)) {
-            // hunt確定purge: 未確定baudの産物 (UART路) のみ捨て、CDC路は温存。
-            // 共有inboxのため全捨て (ib_r=ib_w) するとCDC要求が黙って消える。
-            // temp退避後に戻す (in-place詰めはwrap時に未読を上書き破壊するため)。
-            ib_msg_t keep[IB_N];
-            uint8_t rr = g_s.ib_r, ww = g_s.ib_w, n = 0u, k;
-            while (rr != ww) {
-                if (g_s.ib[rr].tr == (uint8_t)TR_CDC) {
-                    keep[n] = g_s.ib[rr];
-                    n++;
-                }
-                // UART路は捨てる (ib_drop計数なし。旧purgeと同義・CDCは温存)。
-                rr = (uint8_t)((rr + 1u) % IB_N);
-            }
-            for (k = 0u; k < n; k++) {
-                g_s.ib[k] = keep[k];
-            }
+            purge_uart_inbox_locked(true);
             g_s.baud_locked = true;
             g_s.baud_idx = s_hunt.slots[s_hunt.at];
             g_s.baud_save_req = true;
             g_s.baud_save_idx = g_s.baud_idx;
-            g_s.ib_r = 0u;
-            g_s.ib_w = n;
-            /* 確定直後にSTATUSを1発返す。PCの接続確認は HELLO直後に
-             * STATUS_REQを投げるが、確定窓の境界で取りこぼすと
-             * 「STATUSが来ません」と誤表示する。周期STATUS(1s)を待たせない。 */
-            if ((uint8_t)((n + 1u) % IB_N) != g_s.ib_r) {
-                ib_msg_t *m = &g_s.ib[n];
-                m->type = T_STATUS_REQ;
-                m->len = 0u;
-                m->seq = 0u;
-                m->tr = (uint8_t)TR_UART;
-                g_s.ib_w = (uint8_t)((n + 1u) % IB_N);
-            }
             s_hunt.locked = true;
         }
     }
@@ -372,7 +445,6 @@ static void bcon_frame_cb(uint8_t type, const uint8_t *p, uint8_t len,
     }
     if (type == T_STATE && proto_state_len_ok(len)) {
         if (trusted && g_s.state_accept) {
-            g_s.state_frames++;
             g_s.state.buttons =
                 (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
                 ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
@@ -387,6 +459,7 @@ static void bcon_frame_cb(uint8_t type, const uint8_t *p, uint8_t len,
                 g_s.state.rx = (uint16_t)(p[8] | ((uint16_t)p[9] << 8)) & 0x0FFFu;
                 g_s.state.ry = (uint16_t)(p[10] | ((uint16_t)p[11] << 8)) & 0x0FFFu;
             }
+            __atomic_store_n(&g_s.state_frames, g_s.state_frames + 1u, __ATOMIC_RELEASE);
         }
     } else if (type == T_IMU_SAMPLE && len == 12) {
         // IMU生値 (§5.13)。STATEと同trust (確定baud＋state_accept)。
@@ -400,18 +473,18 @@ static void bcon_frame_cb(uint8_t type, const uint8_t *p, uint8_t len,
         if (trusted && g_s.state_accept && p != NULL) {
             memcpy(g_s.kb, p, sizeof(g_s.kb));
             g_s.kb[1] = 0u;
-            g_s.kb_frames++;
+            __atomic_store_n(&g_s.kb_frames, g_s.kb_frames + 1u, __ATOMIC_RELEASE);
         }
     } else if (type == T_NEUTRAL && len == 0) {
         // 安全停止はUNSUPPORTED下でも適用する (dispatchと同義)。
         // ただしhunt確定前は未確定baudのため適用しない。
         if (trusted) {
-            g_s.state_frames++;
             g_s.state.buttons = 0u;
             g_s.state.lx = g_s.state.ly = 0x800u;
             g_s.state.rx = g_s.state.ry = 0x800u;
             memset(g_s.kb, 0, sizeof(g_s.kb));
             g_s.kb_clear_req = true;
+            __atomic_store_n(&g_s.state_frames, g_s.state_frames + 1u, __ATOMIC_RELEASE);
         }
     } else {
         // CONFIG/HELLO/PING等は inbox へ。Core0がdispatchする
@@ -426,15 +499,17 @@ static void bcon_frame_cb(uint8_t type, const uint8_t *p, uint8_t len,
             m->seq = seq;
             m->tr = (uint8_t)TR_UART; // UART路投入
             if (p != NULL && m->len > 0) memcpy(m->payload, p, m->len);
-            g_s.ib_w = nw;
+            __atomic_store_n(&g_s.ib_w, nw, __ATOMIC_RELEASE);
         }
     }
     g_s.last_seq = seq;
     g_s.last_type = type;
-    g_s.frames++;
     g_s.crc_err = s_pst.err_crc;
     g_s.drop_ev = s_pst.err_drop;
+    g_s.perrcode = s_pst.errcode;
+    __atomic_store_n(&g_s.frames, g_s.frames + 1u, __ATOMIC_RELEASE);
     mutex_exit(&g_m);
+    __sev();
 }
 
 // ---------------- Core0: CDC parser callback (Core0-local・mutex pushのみ) ----------------
@@ -449,7 +524,6 @@ static void cdc_frame_cb(uint8_t type, const uint8_t *p, uint8_t len,
     mutex_enter_blocking(&g_m);
     if (type == T_STATE && proto_state_len_ok(len)) {
         if (g_s.state_accept) {
-            g_s.state_frames++;
             g_s.state.buttons =
                 (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
                 ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
@@ -464,6 +538,7 @@ static void cdc_frame_cb(uint8_t type, const uint8_t *p, uint8_t len,
                 g_s.state.rx = (uint16_t)(p[8] | ((uint16_t)p[9] << 8)) & 0x0FFFu;
                 g_s.state.ry = (uint16_t)(p[10] | ((uint16_t)p[11] << 8)) & 0x0FFFu;
             }
+            __atomic_store_n(&g_s.state_frames, g_s.state_frames + 1u, __ATOMIC_RELEASE);
         }
     } else if (type == T_IMU_SAMPLE && len == 12) {
         // IMU生値 (§5.13)。UART路と同形 (CDC路はstate_acceptのみ見る)。
@@ -475,15 +550,15 @@ static void cdc_frame_cb(uint8_t type, const uint8_t *p, uint8_t len,
         if (g_s.state_accept && p != NULL) {
             memcpy(g_s.kb, p, sizeof(g_s.kb));
             g_s.kb[1] = 0u;
-            g_s.kb_frames++;
+            __atomic_store_n(&g_s.kb_frames, g_s.kb_frames + 1u, __ATOMIC_RELEASE);
         }
     } else if (type == T_NEUTRAL && len == 0) {
-        g_s.state_frames++;
         g_s.state.buttons = 0u;
         g_s.state.lx = g_s.state.ly = 0x800u;
         g_s.state.rx = g_s.state.ry = 0x800u;
         memset(g_s.kb, 0, sizeof(g_s.kb));
         g_s.kb_clear_req = true;
+        __atomic_store_n(&g_s.state_frames, g_s.state_frames + 1u, __ATOMIC_RELEASE);
     } else {
         // CONFIG/HELLO/PING等は既存inboxへ。溢れはib_drop (UART路と同一)。
         uint8_t nw = (uint8_t)((g_s.ib_w + 1u) % IB_N);
@@ -496,15 +571,17 @@ static void cdc_frame_cb(uint8_t type, const uint8_t *p, uint8_t len,
             m->seq = seq;
             m->tr = (uint8_t)TR_CDC; // CDC路投入
             if (p != NULL && m->len > 0) memcpy(m->payload, p, m->len);
-            g_s.ib_w = nw;
+            __atomic_store_n(&g_s.ib_w, nw, __ATOMIC_RELEASE);
         }
     }
     g_s.last_seq = seq;
     g_s.last_type = type;
-    g_s.frames++;
     g_s.crc_err = s_cst.err_crc;
     g_s.drop_ev = s_cst.err_drop;
+    g_s.perrcode = s_cst.errcode;
+    __atomic_store_n(&g_s.frames, g_s.frames + 1u, __ATOMIC_RELEASE);
     mutex_exit(&g_m);
+    s_cdc_rx_frames++;
 }
 
 #if POKECON_INPUT
@@ -518,34 +595,39 @@ static void pokecon_drain_byte(uint8_t b) {
     ctrl_state_t ns;
     pokecon_rc_t rc;
     bool done;
-    mutex_enter_blocking(&g_m);
-    ns = g_s.state;
-    mutex_exit(&g_m);
-    done = pokecon_linebuf_feed(&s_pokelb, (char)b, &ns, &rc);
-    if (!done) {
+    if (b != (uint8_t)'\n') {
+        /* 改行以外はバッファ格納のみでmutex不要 (1B毎のロック競合を排除)。 */
+        (void)pokecon_linebuf_feed(&s_pokelb, (char)b, &ns, &rc);
         return;
     }
     mutex_enter_blocking(&g_m);
-    if (rc == POKE_OK) {
-        if (g_s.baud_locked && g_s.state_accept) {
-            g_s.state = ns;
-            g_s.state_frames++;
+    ns = g_s.state;
+    done = pokecon_linebuf_feed(&s_pokelb, (char)b, &ns, &rc);
+    if (done) {
+        if (rc == POKE_OK) {
+            if (g_s.baud_locked && g_s.state_accept) {
+                g_s.state = ns;
+                __atomic_store_n(&g_s.state_frames, g_s.state_frames + 1u, __ATOMIC_RELEASE);
+            }
+        } else if (rc == POKE_END) {
+            if (g_s.baud_locked) {
+                g_s.state = ns;
+                __atomic_store_n(&g_s.state_frames, g_s.state_frames + 1u, __ATOMIC_RELEASE);
+            }
+        } else {
+            if (g_s.crc_err < 0xFFFFu) {
+                g_s.crc_err++;
+            }
         }
-    } else if (rc == POKE_END) {
-        if (g_s.baud_locked) {
-            g_s.state = ns;
-            g_s.state_frames++;
+        if (rc != POKE_IGNORE) {
+            g_s.last_type = (rc == POKE_END) ? T_NEUTRAL : T_STATE;
+            __atomic_store_n(&g_s.frames, g_s.frames + 1u, __ATOMIC_RELEASE);
         }
-    } else {
-        if (g_s.crc_err < 0xFFFFu) {
-            g_s.crc_err++;
-        }
-    }
-    if (rc != POKE_IGNORE) {
-        g_s.frames++;
-        g_s.last_type = (rc == POKE_END) ? T_NEUTRAL : T_STATE;
     }
     mutex_exit(&g_m);
+    if (done && rc != POKE_IGNORE) {
+        __sev();
+    }
 }
 #endif
 
@@ -634,24 +716,7 @@ static void hunt_on_break(uint32_t now) {
     g_s.baud_locked = false;
     g_s.baud_idx = order[0];
     g_s.baud_save_req = false; // 旧要求は無効
-    // BREAK purgeもUART路のみ捨て、CDC路は温存 (hunt確定purgeと同義)。
-    // temp退避後に戻す (in-place詰めはwrap時に未読を上書き破壊するため)。
-    {
-        ib_msg_t keep[IB_N];
-        uint8_t rr = g_s.ib_r, ww = g_s.ib_w, n = 0u, k;
-        while (rr != ww) {
-            if (g_s.ib[rr].tr == (uint8_t)TR_CDC) {
-                keep[n] = g_s.ib[rr];
-                n++;
-            }
-            rr = (uint8_t)((rr + 1u) % IB_N);
-        }
-        for (k = 0u; k < n; k++) {
-            g_s.ib[k] = keep[k];
-        }
-        g_s.ib_r = 0u;
-        g_s.ib_w = n;
-    }
+    purge_uart_inbox_locked(false);
     mutex_exit(&g_m);
 }
 
@@ -704,6 +769,133 @@ static void baudx_do_switch(uint8_t idx) {
     mutex_enter_blocking(&g_m);
     g_s.baud_idx = idx;
     mutex_exit(&g_m);
+}
+
+// Core1 ホットループ (SRAM常駐・XIPストールゼロ・定常時mutexゼロ)。
+static void __not_in_flash_func(core1_run_loop)(void) {
+    uint32_t iters = 0u;
+    uint32_t ovr = 0u;
+    uint32_t last_stat_us = time_us_32();
+    s_hunt.brk_low_since_us = last_stat_us;
+
+    for (;;) {
+        uint32_t wa = dma_hw->ch[g_dma_ch].write_addr;
+        uint32_t idx = (wa - (uint32_t)dma_ring) & (RING_SIZE - 1u);
+        if (idx != g_rd) {
+#if POKECON_INPUT
+            {
+                uint32_t p = g_rd;
+                while (p != idx) {
+                    pokecon_drain_byte(dma_ring[p]);
+                    p = (p + 1u) & (RING_SIZE - 1u);
+                }
+            }
+#else
+            if (idx > g_rd) {
+                parser_feed_buf(&s_parser, &dma_ring[g_rd], idx - g_rd);
+            } else {
+                parser_feed_buf(&s_parser, &dma_ring[g_rd], RING_SIZE - g_rd);
+                if (idx > 0u) parser_feed_buf(&s_parser, &dma_ring[0], idx);
+            }
+#endif
+            g_rd = idx;
+        }
+        if (uart_get_hw(DATA_UART)->rsr & UART_UARTRSR_OE_BITS) {
+            // RP2350: UARTRSR/UARTECRは同一アドレス。rsrへの書込でclear。
+            uart_get_hw(DATA_UART)->rsr = 0xFF;
+            ovr++;
+        }
+        iters++;
+        if ((iters & 0x3FFu) == 0u) {
+            uint32_t now_us = time_us_32();
+            bool need_ms = (!s_hunt.locked || s_baudx.phase != BAUDX_IDLE);
+            bool req = __atomic_load_n(&g_s.baudx_req, __ATOMIC_ACQUIRE);
+            // BREAK検出 (re-hunt要求)。time_us_32で除算ゼロ。
+            bool brk_fire = false;
+            if (gpio_get(DATA_RX_PIN)) {
+                s_hunt.brk_low_since_us = now_us;
+                s_hunt.brk_fired = false;
+            } else if (!s_hunt.brk_fired &&
+                       (uint32_t)(now_us - s_hunt.brk_low_since_us) >= BREAK_LOW_US) {
+                s_hunt.brk_fired = true;
+                brk_fire = true;
+                need_ms = true;
+            }
+            if (s_rx_seen && (uint32_t)(now_us - s_rx_last_us) >= SEQ_RESYNC_IDLE_US) {
+                link_stats_seq_resync(&s_pst);
+                s_rx_seen = false;
+            }
+            if (need_ms || req) {
+                uint32_t now_ms = to_ms_since_boot(get_absolute_time());
+                if (brk_fire) {
+                    hunt_on_break(now_ms);
+                }
+                if (!s_hunt.locked) {
+                    if ((int32_t)(now_ms - s_hunt.dwell_until) >= 0) {
+                        hunt_set_slot((uint8_t)((s_hunt.at + 1u) % s_hunt.nslots),
+                                      now_ms);
+                    } else if (s_pst.err_crc != s_hunt.err_base ||
+                               s_pst.err_drop != s_hunt.drop_base) {
+                        s_hunt.err_base = s_pst.err_crc;
+                        s_hunt.drop_base = s_pst.err_drop;
+                        baud_lock_feed(&s_hunt.lock, false);
+                    }
+                }
+                if (req) {
+                    uint8_t ridx = 0u, actual = 0u;
+                    bool got_req = false;
+                    mutex_enter_blocking(&g_m);
+                    if (g_s.baudx_req) {
+                        actual = g_s.baud_idx;
+                        g_s.baudx_req = false;
+                        got_req = true;
+                        ridx = g_s.baudx_idx;
+                    }
+                    mutex_exit(&g_m);
+                    if (got_req) {
+                        (void)baud_change_request(&s_baudx, actual, ridx, now_ms);
+                    }
+                }
+                if (s_baudx.phase == BAUDX_ARMED &&
+                    (int32_t)(now_ms - s_baudx.at) >= 0) {
+                    baudx_do_switch(s_baudx.target);
+                    s_baudx.phase = BAUDX_MOVED;
+                    s_baudx.revert_at = now_ms + BAUDX_REVERT_MS;
+                    s_baudx.adopt_n = 0u;
+                } else if (s_baudx.phase == BAUDX_MOVED) {
+                    if (s_baudx.adopt_n >= 2u) {
+                        s_baudx.phase = BAUDX_IDLE;
+                    } else {
+                        if (s_pst.err_crc != s_baudx.err_base ||
+                            s_pst.err_drop != s_baudx.drop_base) {
+                            s_baudx.err_base = s_pst.err_crc;
+                            s_baudx.drop_base = s_pst.err_drop;
+                            s_baudx.adopt_n = 0u;
+                        }
+                        if ((int32_t)(now_ms - s_baudx.revert_at) >= 0) {
+                            baudx_do_switch(s_baudx.prev);
+                            s_baudx.phase = BAUDX_IDLE;
+                            mutex_enter_blocking(&g_m);
+                            g_s.baudx_reverted = true;
+                            g_s.baudx_rev_idx = s_baudx.cur;
+                            mutex_exit(&g_m);
+                        }
+                    }
+                }
+            }
+            if ((uint32_t)(now_us - last_stat_us) >= 50000u) {
+                last_stat_us = now_us;
+                mutex_enter_blocking(&g_m);
+                g_s.iters = iters;
+                g_s.overruns = ovr;
+                g_s.crc_err = s_pst.err_crc;
+                g_s.drop_ev = s_pst.err_drop;
+                g_s.last_seq = s_pst.last_seq;
+                g_s.perrcode = s_pst.errcode;
+                mutex_exit(&g_m);
+            }
+        }
+    }
 }
 
 static void core1_entry(void) {
@@ -791,145 +983,38 @@ static void core1_entry(void) {
     dma_channel_configure(g_dma_ch, &c, dma_ring, &uart_get_hw(DATA_UART)->dr,
                           0xFFFFFFFFu, true);
 
-    uint32_t iters = 0;
-    uint32_t ovr = 0;
     mutex_enter_blocking(&g_m);
     if (g_s.boot_code == 1) g_s.boot_code = 3u;
     mutex_exit(&g_m);
     g_core1_booted = true;
 
-    for (;;) {
-        // hunt sweep (B-0): !lockedならsession有無にかかわらず継続する。
-        // (旧一時停止は撤去: Switch先行接続でPCと無関係なslotに凍結し、
-        // PCが永久にlockできなくなるため。確定前UARTは無trafficのため
-        // sessionへの影響なし)。確定後は永久固定 (再開はBREAKのみ)。
-        if ((iters & 0x3FFu) == 0u) {
-            uint32_t now = to_ms_since_boot(get_absolute_time());
-            // BREAK検出 (re-hunt要求)。gpio_getはpin機能に関わらず
-            // 読めるため、どのbaudでも検出できる。
-            if (gpio_get(DATA_RX_PIN)) {
-                s_hunt.brk_low_since = now;
-                s_hunt.brk_fired = false;
-            } else if (!s_hunt.brk_fired &&
-                       (int32_t)(now - s_hunt.brk_low_since) >=
-                       (int32_t)BREAK_LOW_MS) {
-                s_hunt.brk_fired = true;
-                hunt_on_break(now);
-            }
-            if (s_rx_seen && (int32_t)(now - s_rx_last_ms) >=
-                             (int32_t)SEQ_RESYNC_IDLE_MS) {
-                link_stats_seq_resync(&s_pst);
-                s_rx_seen = false;
-            }
-            if (!s_hunt.locked) {
-                if ((int32_t)(now - s_hunt.dwell_until) >= 0) {
-                    hunt_set_slot((uint8_t)((s_hunt.at + 1u) % s_hunt.nslots),
-                                  now);
-                } else if (s_pst.err_crc != s_hunt.err_base ||
-                           s_pst.err_drop != s_hunt.drop_base) {
-                    // 有効でないframeの痕跡＝lock対の分断。計数を割る。
-                    s_hunt.err_base = s_pst.err_crc;
-                    s_hunt.drop_base = s_pst.err_drop;
-                    baud_lock_feed(&s_hunt.lock, false);
-                }
-            }
-            // BAUD_SET (B §3): Core0要求の合意切替＋2s自動復帰。実行は
-            // Core1 (DMA/UART所有)。確定保存はcb側のadopt対が行う。
-            {
-                bool req = false;
-                uint8_t ridx = 0u, actual = 0u;
-                mutex_enter_blocking(&g_m);
-                if (g_s.baudx_req) {
-                    actual = g_s.baud_idx;
-                    g_s.baudx_req = false;
-                    req = true;
-                    ridx = g_s.baudx_idx;
-                }
-                mutex_exit(&g_m);
-                if (req) {
-                    (void)baud_change_request(&s_baudx, actual, ridx, now);
-                }
-            }
-            if (s_baudx.phase == BAUDX_ARMED &&
-                (int32_t)(now - s_baudx.at) >= 0) {
-                baudx_do_switch(s_baudx.target);
-                s_baudx.phase = BAUDX_MOVED;
-                s_baudx.revert_at = now + BAUDX_REVERT_MS;
-                s_baudx.adopt_n = 0u;
-            } else if (s_baudx.phase == BAUDX_MOVED) {
-                if (s_baudx.adopt_n >= 2u) {
-                    s_baudx.phase = BAUDX_IDLE; // 確定。以後は新rateで運用。
-                } else {
-                    if (s_pst.err_crc != s_baudx.err_base ||
-                        s_pst.err_drop != s_baudx.drop_base) {
-                        s_baudx.err_base = s_pst.err_crc;
-                        s_baudx.drop_base = s_pst.err_drop;
-                        s_baudx.adopt_n = 0u;
-                    }
-                    if ((int32_t)(now - s_baudx.revert_at) >= 0) {
-                        baudx_do_switch(s_baudx.prev);
-                        s_baudx.phase = BAUDX_IDLE;
-                        mutex_enter_blocking(&g_m);
-                        g_s.baudx_reverted = true;
-                        g_s.baudx_rev_idx = s_baudx.cur;
-                        mutex_exit(&g_m);
-                    }
-                }
-            }
-        }
-        uint32_t wa = dma_hw->ch[g_dma_ch].write_addr;
-        uint32_t idx = (wa - (uint32_t)dma_ring) & (RING_SIZE - 1);
-        if (idx != g_rd) {
-#if POKECON_INPUT
-            {
-                uint32_t p = g_rd;
-                while (p != idx) {
-                    pokecon_drain_byte(dma_ring[p]);
-                    p = (p + 1u) & (RING_SIZE - 1u);
-                }
-            }
-#else
-            if (idx > g_rd) {
-                parser_feed_buf(&s_parser, &dma_ring[g_rd], idx - g_rd);
-            } else {
-                parser_feed_buf(&s_parser, &dma_ring[g_rd], RING_SIZE - g_rd);
-                if (idx > 0) parser_feed_buf(&s_parser, &dma_ring[0], idx);
-            }
-#endif
-            g_rd = idx;
-        }
-        if (uart_get_hw(DATA_UART)->rsr & UART_UARTRSR_OE_BITS) {
-            // RP2350: UARTRSR/UARTECRは同一アドレス。rsrへの書込でclear。
-            uart_get_hw(DATA_UART)->rsr = 0xFF;
-            ovr++;
-        }
-        iters++;
-        if ((iters & 0xFFFu) == 0) {
-            mutex_enter_blocking(&g_m);
-            g_s.iters = iters;
-            g_s.overruns = ovr;
-            g_s.crc_err = s_pst.err_crc;
-            g_s.drop_ev = s_pst.err_drop;
-            g_s.last_seq = s_pst.last_seq;
-            g_s.perrcode = s_pst.errcode;
-            mutex_exit(&g_m);
-        }
-    }
+    core1_run_loop();
 }
 
-// ---------------- Core0: UART1 TX (Pico->PC。RX DMAと方向が独立) ----------------
+// ---------------- Core0: UART1 TX (Pico->PC。非ブロッキングリング＋FIFO即排出) ----------------
 // UART専用gate (baud_locked)。CDC TXはcdc_tx_frameの独立gateを使う。
 static void uart_tx_frame(uint8_t type, const uint8_t *payload, uint8_t len) {
     uint8_t out[PROTO_FRAME_MAX];
     size_t n;
+    uint16_t used;
     if (!s_baud_tx_ok) {
         return; // hunt中TX抑制 (B-0)。確定後に開放する。
     }
     n = frame_build(out, type, payload, len, g_tx_seq);
-    g_tx_seq++;
-    if (n > 0) {
-        uart_write_blocking(DATA_UART, out, n);
+    if (n == 0u) {
+        return;
     }
+    data_uart_tx_drain();
+    used = (uint16_t)(s_u1_w - s_u1_r);
+    if ((uint32_t)used + (uint32_t)n > DATA_TX_RING_SIZE) {
+        return; // 背圧時はブロックせず破棄 (WDT安全)
+    }
+    for (size_t i = 0u; i < n; i++) {
+        s_u1_ring[s_u1_w & DATA_TX_RING_MASK] = out[i];
+        s_u1_w++;
+    }
+    g_tx_seq++;
+    data_uart_tx_drain();
 }
 
 // ---------------- Core0: CDC TX (Pico->PC。UART huntとは無関係) ----------------
@@ -1105,8 +1190,8 @@ static void exec_fx(uint32_t now_ms) {
 }
 
 // ---------------- Core0: outbox flush ----------------
-static void flush_outbox(void) {
-    for (uint8_t i = 0u; i < g_vs.ob_n; i++) {
+static void flush_outbox_from(uint8_t base) {
+    for (uint8_t i = base; i < g_vs.ob_n; i++) {
         v3_ob_t *o = &g_vs.ob[i];
         if (o->act == ACT_SEND_STATUS) {
             send_status();
@@ -1134,7 +1219,11 @@ static void flush_outbox(void) {
             tx_frame(T_COLOR_INFO, spi_color_6050, 12);
         }
     }
-    g_vs.ob_n = 0u;
+    g_vs.ob_n = base;
+}
+
+static void flush_outbox(void) {
+    flush_outbox_from(0u);
 }
 
 // ---------------- Core0: LOG_UART BOOTSEL行 (開発用・単独UART運用) ----------------
@@ -1187,14 +1276,11 @@ static void poll_log_bootsel(uint32_t now) {
 }
 
 // ---------------- Core0: CDC pump (無線CDC路のbyte列→Core0-local parser) ----------------
-// g_m非保持で呼ぶこと (cdc_frame_cb内でenterするため)。1tick当り最大64B
-// (usb_cdc_task_pollの上限)。trusted条件はCDC connected。
-// UART hunt路 (s_hunt/s_baudx/store_baud) に一切触れない。
-// 輸送切替時 (初回CDC byte) およびCDC路の無通信1000ms境界では自statsへ
-// link_stats_seq_resync (Core1 SEQ_RESYNC_IDLE_MSと同一値・CDC路専用)。
+// g_m非保持で呼ぶこと (cdc_frame_cb内でenterするため)。1回最大256Bを一括汲み上げ。
+// バッファはstatic配置 (Core0専用・非再入、2KBスタック節約)。
+static uint8_t s_cdc_rx_buf[256];
 static void cdc_poll_feed(uint32_t now) {
-    uint8_t buf[64];
-    int n = 0;
+    uint32_t n;
     if (!s_cdc_armed) {
         memset(&s_cst, 0, sizeof(s_cst));
         parser_init(&s_cparser, cdc_frame_cb, NULL, &s_cst);
@@ -1208,8 +1294,8 @@ static void cdc_poll_feed(uint32_t now) {
         link_stats_seq_resync(&s_cst);
         s_cdc_idle_gated = false;
     }
-    usb_cdc_task_poll(buf, &n);
-    if (n <= 0) {
+    n = usb_cdc_read_bytes(s_cdc_rx_buf, (uint32_t)sizeof(s_cdc_rx_buf));
+    if (n == 0u) {
         return;
     }
     if (!s_cdc_fed) {
@@ -1219,15 +1305,9 @@ static void cdc_poll_feed(uint32_t now) {
         s_cdc_fed = true;
     }
     {
-        uint32_t f0, f1;
-        mutex_enter_blocking(&g_m);
-        f0 = g_s.frames;
-        mutex_exit(&g_m);
-        parser_feed_buf(&s_cparser, buf, (size_t)n);
-        mutex_enter_blocking(&g_m);
-        f1 = g_s.frames;
-        mutex_exit(&g_m);
-        if (f1 != f0) {
+        uint32_t f0 = s_cdc_rx_frames;
+        parser_feed_buf(&s_cparser, s_cdc_rx_buf, (size_t)n);
+        if (s_cdc_rx_frames != f0) {
             s_cdc_last_ms = now;
             s_cdc_idle_gated = true;
             s_last_rx_transport = TR_CDC; // CDCで受理frameあり→応答はCDCへ
@@ -1235,71 +1315,48 @@ static void cdc_poll_feed(uint32_t now) {
     }
 }
 
-// ---------------- Core0: 1ms tick (pull/pack/drain/FX/flush/usb/neutral) ----------------
-static void poll_tick(uint32_t now) {
-    bcon_shared_t cp;
-    uint8_t pb[3];
-    bool advanced;
-    bool cdc_has;
-    bool kb_clear;
-    // CDC pumpはg_m非保持区間で先に回す (cbがenterするため)。
-    // Core1 UART路・DMA・huntとは無関係。HID profile時は不応答。
-    // log CDCの送出もここ (probe_lineはTinyUSBを触らない)。
-    usb_cdc_log_task();
-    cdc_poll_feed(now);
-    mutex_enter_blocking(&g_m);
-    cp = g_s;
-    mutex_exit(&g_m);
-    // m3: dispatchのUNSUPPORTEDをCore1高速路へmirror
-    // (Core0書込・Core1読込。bt_sessionと同型)。
-    mutex_enter_blocking(&g_m);
-    g_s.state_accept = g_vs.state_accept;
-    kb_clear = g_s.kb_clear_req;
-    if (kb_clear) {
-        g_s.kb_clear_req = false;
-    }
-    mutex_exit(&g_m);
-    if (kb_clear) {
-        usb_wired_keyboard_reset();
+// Core0ミラー状態 (変化時のみmutex取得してCore1へ同期)。
+static bool s_mirrored_state_accept = true;
+static bool s_mirrored_bt_session = false;
+static bool s_inbox_drained_this_ms = false;
+static ctrl_state_t s_applied_state = { 0u, 0x800u, 0x800u, 0x800u, 0x800u };
+
+// ---------------- Core0: 高速イベントサービス (SRAM常駐・定常時mutexゼロ) ----------------
+// 有線wired_loopでは毎周(数us)、無線では1ms tickで呼ばれる。
+// 520Bのbcon_shared_t丸ごとコピーを完全撤去し、変化があった要素だけ最小限取得する。
+static void __not_in_flash_func(core0_fast_service)(uint32_t now) {
+    bool cdc_has = false;
+    bool baud_locked;
+
+    data_uart_tx_drain();
+    log_uart_drain();
+
+    if (!s_wired) {
+        usb_cdc_log_task();
+        cdc_poll_feed(now);
+        cdc_has = usb_cdc_connected();
     }
 
-    // inbox drain → dispatch。live indexで空になるまで回す。
-    // (旧コードはスナップショット判定で無限ループしたためlive indexで回す。)
-    g_vs.cap_valid = probe_cap_valid;
-    g_vs.player_lamp = probe_player_id;
-    // PLAYER_INFO flags (spec §5.8): bit0 IMU・bit1 vib・bit2 cap_saved。
-    // bit0は無線probe側と有線USB側(0x40受信)のOR。有線のみ運用でも見える。
-    // bit3-4=0x41のgyroレンジ・bit5-6=accelレンジ (Switch要求の可視化。
-    // PC側は未知bitを無視するため後方互換)。
-    // bit2は取込済みwakeの保存有無 (BEACON再生可否)。再生自体は成功信号にしない。
+    // Core0 -> Core1 フラグ同期 (変化時のみmutex取得)。
     {
-        uint8_t gyro_sel = 0u;
-        uint8_t accel_sel = 0u;
-        usb_imu_get_sensitivity(&gyro_sel, &accel_sel);
-        g_vs.player_flags = (uint8_t)(
-            ((probe_imu_enabled || bcon_wired_imu) ? 0x01u : 0u) |
-            (probe_vibration_enabled ? 0x02u : 0u) |
-            (probe_cap_valid ? 0x04u : 0u) |
-            (uint8_t)((gyro_sel & 3u) << 3) |
-            (uint8_t)((accel_sel & 3u) << 5) |
-            (usb_imu_sensitivity_seen() ? 0x80u : 0u));
+        bool bt_now = (probe_hid_cid != 0u);
+        if (g_vs.state_accept != s_mirrored_state_accept ||
+            bt_now != s_mirrored_bt_session) {
+            mutex_enter_blocking(&g_m);
+            g_s.state_accept = g_vs.state_accept;
+            g_s.bt_session = bt_now;
+            mutex_exit(&g_m);
+            s_mirrored_state_accept = g_vs.state_accept;
+            s_mirrored_bt_session = bt_now;
+        }
     }
-    g_vs.player_valid = probe_player_seen;
-    v3_player_tick(&g_vs);
-    g_vs.rumble_l = probe_rumble_l;
-    g_vs.rumble_r = probe_rumble_r;
-    g_vs.rumble_valid = probe_rumble_seen;
-    v3_rumble_tick(&g_vs);
-    // baud hunt (B-0)＋BAUD_SET (B §3): session発行＋保存drain＋復帰報告。
-    // inbox/FXは確定まで閉じる (確定前バイトはuntrusted)。
-    bool baud_locked;
-    {
-        bool save_req;
-        uint8_t save_idx;
-        bool rev;
-        uint8_t rev_idx;
+
+    // baud確定・復帰イベント (稀なイベント時のみmutex取得)。
+    if (__atomic_load_n(&g_s.baud_save_req, __ATOMIC_ACQUIRE) ||
+        __atomic_load_n(&g_s.baudx_reverted, __ATOMIC_ACQUIRE)) {
+        bool save_req, rev;
+        uint8_t save_idx, rev_idx;
         mutex_enter_blocking(&g_m);
-        g_s.bt_session = (probe_hid_cid != 0u);
         save_req = g_s.baud_save_req;
         save_idx = g_s.baud_save_idx;
         if (save_req) {
@@ -1310,7 +1367,6 @@ static void poll_tick(uint32_t now) {
         if (rev) {
             g_s.baudx_reverted = false;
         }
-        baud_locked = g_s.baud_locked;
         mutex_exit(&g_m);
         if (save_req) {
             char bl[48];
@@ -1326,24 +1382,23 @@ static void poll_tick(uint32_t now) {
             probe_line(br);
         }
     }
+
+    baud_locked = __atomic_load_n(&g_s.baud_locked, __ATOMIC_ACQUIRE);
     if (s_baud_was_locked && !baud_locked) {
         probe_line("data baud re-hunt"); // BREAK等による確定解除
     }
     s_baud_was_locked = baud_locked;
     s_baud_tx_ok = baud_locked;
-    // inbox/FX gate: UART確定路またはCDC路。UART未確定でもCDC接続中は
-    // CDC受理frame (hunt bypass) をdispatchする。応答は当該msgの投入路タグで
-    // 設定 (同一tick混在対応)。UART路msgはTR_UARTへ、CDC路msgはTR_CDCへ。
-    cdc_has = usb_cdc_connected();
-    if (baud_locked || cdc_has) {
-        bool drained = false;
+
+    // inbox drain: ib_w != ib_r の時だけロック取得して即処理・即応答。
+    if ((baud_locked || cdc_has) &&
+        __atomic_load_n(&g_s.ib_w, __ATOMIC_ACQUIRE) != g_s.ib_r) {
         for (;;) {
             ib_msg_t cur;
             bool empty;
             mutex_enter_blocking(&g_m);
             empty = (g_s.ib_r == g_s.ib_w);
             if (!empty) {
-                // payload最大32Bを局所複写 (mutex内でdispatchしない)。
                 cur = g_s.ib[g_s.ib_r];
                 g_s.ib_r = (uint8_t)((g_s.ib_r + 1u) % IB_N);
             }
@@ -1351,114 +1406,168 @@ static void poll_tick(uint32_t now) {
             if (empty) {
                 break;
             }
-            drained = true;
-            // 応答輸送は当該msgの投入路タグで設定 (同一tick混在対応。
-            // baud_locked一括TR_UART上書きはCDC応答をUARTへ誤送するため禁止)。
+            s_inbox_drained_this_ms = true;
             s_last_rx_transport = (cur.tr == (uint8_t)TR_CDC) ? TR_CDC : TR_UART;
-            // STATE/NEUTRALのlive適用はCore1高速路 (UART) / cdc_frame_cb (CDC) が
-            // 担う (UNSUPPORTED下のSTATE拒否を含む)。ここではCONFIG等のfx/obのみ扱う。
+#if BCON_PERF_PROBE
+            if (cur.type == 0x3Eu && cur.len == 0u) {
+                usb_wired_stats_t ws;
+                uint8_t perf[24];
+                uint32_t vals[6];
+                usb_wired_get_stats(&ws);
+                vals[0] = ws.in30;
+                vals[1] = ws.in0_done_n;
+                vals[2] = ws.in0_dt_min_us;
+                vals[3] = ws.in0_dt_max_us;
+                vals[4] = ws.in0_dt_last_us;
+                vals[5] = (uint32_t)((bcon_wired_imu ? 1u : 0u) |
+                                     (bcon_imu_streaming ? 2u : 0u) |
+                                     ((uint32_t)USB_WIRED_BINTERVAL << 8));
+                memcpy(perf, vals, sizeof(perf));
+                tx_frame(0x2Eu, perf, (uint8_t)sizeof(perf));
+                usb_wired_reset_poll_stats();
+                continue;
+            }
+#endif
             {
-                uint8_t ob_base = g_vs.ob_n; // 当該msg由来のqueue分だけ即flush
+                uint8_t ob_base = g_vs.ob_n;
                 (void)v3_on_frame(&g_vs, cur.type, cur.payload, cur.len, cur.seq);
-                // fxは1枠のため frameごとに実行する。drain後に1回だけだと、同じtickに
-                // CONFIGが2つ届いたとき先のfxが後のfxで上書きされ黙って消える。
                 exec_fx(now);
-                // 応答は当該msgの投入路へ (同一tick混在でも誤送なし)。
-                // flush_outboxはob全体を送るため、既存queue分(PLAYER_INFO等の
-                // tick queue)より後ろの当該msg分だけ送る。先にflushして既存分を
-                // 当該msg輸送へ誤送しないよう、base以前は残す。
-                while (g_vs.ob_n > ob_base) {
-                    // 先頭1件だけ送って詰める (順序保持・当該msg輸送のまま)。
-                    v3_ob_t o = g_vs.ob[ob_base];
-                    uint8_t k;
-                    for (k = ob_base; k + 1u < g_vs.ob_n; k++) {
-                        g_vs.ob[k] = g_vs.ob[k + 1u];
-                    }
-                    g_vs.ob_n--;
-                    // 送出 (flush_outboxの1件版。ACT追加時は両方に足すこと)。
-                    if (o.act == ACT_SEND_STATUS) {
-                        send_status();
-                    } else if (o.act == ACT_SEND_PONG) {
-                        tx_frame(T_PONG, &o.arg, 1);
-                    } else if (o.act == ACT_SEND_RUMBLE) {
-                        uint8_t ra[2];
-                        ra[0] = g_vs.rumble_sent_l;
-                        ra[1] = g_vs.rumble_sent_r;
-                        tx_frame(T_RUMBLE, ra, 2);
-                    } else if (o.act == ACT_SEND_HELLO_ACK) {
-                        uint8_t ack[4];
-                        ack[0] = PROTO_VER;
-                        ack[1] = FW_MAJOR;
-                        ack[2] = FW_MINOR;
-                        ack[3] = g_vs.result;
-                        tx_frame(T_HELLO_ACK, ack, 4);
-                    } else if (o.act == ACT_SEND_PLAYER_INFO) {
-                        uint8_t pi[2];
-                        pi[0] = g_vs.player_sent_lamp;
-                        pi[1] = g_vs.player_sent_flags;
-                        tx_frame(T_PLAYER_INFO, pi, 2);
-                    } else if (o.act == ACT_SEND_COLOR_INFO) {
-                        tx_frame(T_COLOR_INFO, spi_color_6050, 12);
+                flush_outbox_from(ob_base);
+            }
+        }
+        data_uart_tx_drain();
+    }
+
+    // STATE / KEYBOARD 更新 (フレーム増加時またはkb_clear時のみmutex取得)。
+    {
+        uint32_t sf = __atomic_load_n(&g_s.state_frames, __ATOMIC_ACQUIRE);
+        uint32_t kf = __atomic_load_n(&g_s.kb_frames, __ATOMIC_ACQUIRE);
+        bool kclr = __atomic_load_n(&g_s.kb_clear_req, __ATOMIC_ACQUIRE);
+        if (sf != s_last_state_frames || kf != s_last_kb_frames || kclr) {
+            ctrl_state_t st;
+            uint8_t kb_cp[8];
+            bool kb_clear;
+            uint32_t sf2, kf2;
+            mutex_enter_blocking(&g_m);
+            st = g_s.state;
+            memcpy(kb_cp, g_s.kb, sizeof(kb_cp));
+            sf2 = g_s.state_frames;
+            kf2 = g_s.kb_frames;
+            kb_clear = g_s.kb_clear_req;
+            if (kb_clear) {
+                g_s.kb_clear_req = false;
+            }
+            mutex_exit(&g_m);
+
+            if (kb_clear) {
+                usb_wired_keyboard_reset();
+            }
+            if (sf2 != s_last_state_frames) {
+                bool changed = (st.buttons != s_applied_state.buttons ||
+                                st.lx != s_applied_state.lx ||
+                                st.ly != s_applied_state.ly ||
+                                st.rx != s_applied_state.rx ||
+                                st.ry != s_applied_state.ry);
+                if (changed) {
+                    uint8_t pb[3];
+                    ctrl_pack_btn3(&st, pb);
+                    bcon_btn[0] = pb[0];
+                    bcon_btn[1] = pb[1];
+                    bcon_btn[2] = pb[2];
+                    bcon_lx = st.lx;
+                    bcon_ly = st.ly;
+                    bcon_rx = st.rx;
+                    bcon_ry = st.ry;
+                    probe_btn[0] = pb[0];
+                    probe_btn[1] = pb[1];
+                    probe_btn[2] = pb[2];
+                    probe_lx = st.lx;
+                    probe_ly = st.ly;
+                    probe_rx = st.rx;
+                    probe_ry = st.ry;
+                    probe_procon_u32 = st.buttons;
+                    s_applied_state = st;
+                    if (!s_wired) {
+                        probe_notify_input_changed(now);
                     }
                 }
+                s_last_state_frames = sf2;
+                s_last_state_ms = now;
+                if (s_neutral_hold) {
+                    s_neutral_hold = false;
+                }
             }
-        }
-        // 周期STATUS等のdrain外応答の既定: drain空tickのみ適用。
-        // CDC connectedならCDC、else UART lockedならUART (要求元輸送の既定)。
-        if (!drained) {
-            if (cdc_has) {
-                s_last_rx_transport = TR_CDC;
-            } else if (baud_locked) {
-                s_last_rx_transport = TR_UART;
+            if (kf2 != s_last_kb_frames || kb_clear) {
+                memcpy(bcon_kb, kb_cp, sizeof(bcon_kb));
+                if (s_last_kb_frames == 0u && kf2 > 0u) {
+                    probe_line("KEYBOARD rx");
+                }
+                s_last_kb_frames = kf2;
             }
         }
     }
-    flush_outbox();
-    // 共有u32 → pack → bcon_*/probe_* (Core0単独)。
-    ctrl_pack_btn3(&cp.state, pb);
-    bcon_btn[0] = pb[0];
-    bcon_btn[1] = pb[1];
-    bcon_btn[2] = pb[2];
-    memcpy(bcon_kb, cp.kb, sizeof(bcon_kb));
-    if (cp.kb_frames != s_last_kb_frames) {
-        if (s_last_kb_frames == 0u && cp.kb_frames > 0u) {
-            probe_line("KEYBOARD rx");
-        }
-        s_last_kb_frames = cp.kb_frames;
-    }
-    bcon_lx = cp.state.lx;
-    bcon_ly = cp.state.ly;
-    bcon_rx = cp.state.rx;
-    bcon_ry = cp.state.ry;
-    probe_btn[0] = pb[0];
-    probe_btn[1] = pb[1];
-    probe_btn[2] = pb[2];
-    probe_lx = cp.state.lx;
-    probe_ly = cp.state.ly;
-    probe_rx = cp.state.rx;
-    probe_ry = cp.state.ry;
-    // BT送出はhid.cで素u32＋roleからpackする (role0はctrl_pack_btn3委譲で同一)。
-    // STATE ingest自体はrole非依存 (Core1はu32のまま格納)。
-    probe_procon_u32 = cp.state.buttons;
 
-    // STATE到着追跡＋timeout-neutral (200ms。spec §8)。
+    // IMU新着の即時検知 (core0_slow_1msを待たず15msモードへ切替)。
+    if (!bcon_imu_streaming &&
+        __atomic_load_n(&g_s.imu_pending.valid, __ATOMIC_ACQUIRE) &&
+        __atomic_load_n(&g_s.imu_pending.frames, __ATOMIC_ACQUIRE) != s_last_imu_frames) {
+        bcon_imu_streaming = true;
+    }
+
     // 正常受信でCONFIG拒否コードを戻す (spec §5.5)。種別を問わない。
-    if (cp.frames != s_last_frames) {
-        s_last_frames = cp.frames;
-        if (g_vs.errcode != 0u && cp.frames > 0u) {
-            g_vs.errcode = 0u;
+    {
+        uint32_t fr = __atomic_load_n(&g_s.frames, __ATOMIC_ACQUIRE);
+        if (fr != s_last_frames) {
+            s_last_frames = fr;
+            if (g_vs.errcode != 0u && fr > 0u) {
+                g_vs.errcode = 0u;
+            }
         }
     }
-    // 中立維持の延長は適用したSTATE/NEUTRALだけで行う (spec §8)。
-    advanced = (cp.state_frames != s_last_state_frames);
-    if (advanced) {
-        s_last_state_frames = cp.state_frames;
-        s_last_state_ms = now;
-        if (s_neutral_hold) {
-            s_neutral_hold = false;
+}
+
+// ---------------- Core0: 1ms 周期ハウスキーピング (timeout/telemetry/WDT/reboot) ----------------
+static void core0_slow_1ms(uint32_t now) {
+    bool baud_locked = __atomic_load_n(&g_s.baud_locked, __ATOMIC_ACQUIRE);
+    bool cdc_has = (!s_wired) && usb_cdc_connected();
+
+    if (!s_inbox_drained_this_ms) {
+        if (cdc_has) {
+            s_last_rx_transport = TR_CDC;
+        } else if (baud_locked) {
+            s_last_rx_transport = TR_UART;
         }
-    } else if (!s_neutral_hold &&
-               (int32_t)(now - s_last_state_ms) >= (int32_t)TIMEOUT_NEUTRAL_MS) {
+    }
+    s_inbox_drained_this_ms = false;
+
+    g_vs.cap_valid = probe_cap_valid;
+    g_vs.player_lamp = probe_player_id;
+    {
+        uint8_t gyro_sel = 0u;
+        uint8_t accel_sel = 0u;
+        usb_imu_get_sensitivity(&gyro_sel, &accel_sel);
+        g_vs.player_flags = (uint8_t)(
+            ((probe_imu_enabled || bcon_wired_imu) ? 0x01u : 0u) |
+            (probe_vibration_enabled ? 0x02u : 0u) |
+            (probe_cap_valid ? 0x04u : 0u) |
+            (uint8_t)((gyro_sel & 3u) << 3) |
+            (uint8_t)((accel_sel & 3u) << 5) |
+            (usb_imu_sensitivity_seen() ? 0x80u : 0u));
+    }
+    g_vs.player_valid = probe_player_seen;
+    v3_player_tick(&g_vs);
+    if (s_wired) {
+        usb_wired_feed_player(&g_vs);
+    }
+    g_vs.rumble_l = probe_rumble_l;
+    g_vs.rumble_r = probe_rumble_r;
+    g_vs.rumble_valid = probe_rumble_seen;
+    v3_rumble_tick(&g_vs);
+    flush_outbox();
+
+    // 200ms timeout-neutral (spec §8)。
+    if (!s_neutral_hold &&
+        (int32_t)(now - s_last_state_ms) >= (int32_t)TIMEOUT_NEUTRAL_MS) {
         bool live;
         bool kb_live = false;
         mutex_enter_blocking(&g_m);
@@ -1483,6 +1592,14 @@ static void poll_tick(uint32_t now) {
             memset(g_s.kb, 0, sizeof(g_s.kb));
         }
         mutex_exit(&g_m);
+        if (live) {
+            bcon_btn[0] = bcon_btn[1] = bcon_btn[2] = 0u;
+            bcon_lx = bcon_ly = 0x800u;
+            bcon_rx = bcon_ry = 0x800u;
+            s_applied_state.buttons = 0u;
+            s_applied_state.lx = s_applied_state.ly = 0x800u;
+            s_applied_state.rx = s_applied_state.ry = 0x800u;
+        }
         if (kb_live) {
             memset(bcon_kb, 0, sizeof(bcon_kb));
             usb_wired_keyboard_reset();
@@ -1495,17 +1612,16 @@ static void poll_tick(uint32_t now) {
         }
         s_neutral_hold = true;
     }
-    // IMU timeout (§5.13)。蓄積バッファの管理だけをここで行い、0x30生成側
-    // (wired usb_wired.c / 無線 bt/hid.c) が bcon_imu_take3() で1回だけ
-    // 消費する。100msレポート途絶で古い蓄積を捨て、500ms無受信で静止値へ。
-    {
-        uint32_t imu_frames = cp.imu_pending.frames;
-        uint32_t imu_pending = cp.imu_pending.pending;
-        bool imu_valid = cp.imu_pending.valid;
+
+    // IMU timeout (§5.13)。validになるまではロック取得ゼロ。
+    if (__atomic_load_n(&g_s.imu_pending.valid, __ATOMIC_ACQUIRE)) {
+        uint32_t imu_frames = __atomic_load_n(&g_s.imu_pending.frames, __ATOMIC_ACQUIRE);
+        uint32_t imu_pending = __atomic_load_n(&g_s.imu_pending.pending, __ATOMIC_ACQUIRE);
         if (imu_frames != s_last_imu_frames) {
             s_last_imu_frames = imu_frames;
             s_last_imu_ms = now;
             s_imu_static_latched = false;
+            bcon_imu_streaming = true;
         }
         if (imu_pending == 0u) {
             s_imu_pending_since_ms = 0u;
@@ -1514,55 +1630,74 @@ static void poll_tick(uint32_t now) {
         }
         if (imu_pending != 0u &&
             (int32_t)(now - s_imu_pending_since_ms) >= (int32_t)IMU_GYRO_ZERO_MS) {
-            // 0x30が来ないまま100ms経過: 古い動きを遅延レポートで再生しない。
-            // 破棄区間の角度は保存しない (fresh response優先)。
             mutex_enter_blocking(&g_m);
             if (g_s.imu_pending.frames == imu_frames) {
                 imu3_drop_pending(&g_s.imu_pending);
                 s_imu_pending_since_ms = 0u;
             } else {
-                // スナップショット後の新着はfresh dataとして保持する。
                 s_imu_pending_since_ms = now;
             }
             mutex_exit(&g_m);
         }
-        if (imu_valid && !s_imu_static_latched &&
+        if (!s_imu_static_latched &&
             (int32_t)(now - s_last_imu_ms) >= (int32_t)IMU_STATIC_MS) {
             mutex_enter_blocking(&g_m);
-            /* cpコピー後にCore1が新サンプルを積んだ場合は静止値で潰さない。 */
             if (g_s.imu_pending.frames == imu_frames) {
                 imu3_set_static(&g_s.imu_pending);
                 s_imu_static_latched = true;
+                bcon_imu_streaming = false;
             }
             mutex_exit(&g_m);
         }
     }
 
-    usb_wired_task(now);
-    link_poll(now);
+    if (!s_wired) {
+        link_poll(now);
+    }
     watchdog_update();
     poll_log_bootsel(now);
+    data_uart_tx_drain();
+    log_uart_drain();
+
     if (s_bootsel_at != 0u && (int32_t)(now - s_bootsel_at) >= 0) {
         probe_line("rebooting to BOOTSEL...");
-        sleep_ms(50);
+        data_uart_tx_flush_bounded(40u);
+        log_uart_flush_bounded(40u);
+        sleep_ms(10);
         reset_usb_boot(0, 0);
         while (1) tight_loop_contents();
     }
     if (s_reboot_at != 0u && (int32_t)(now - s_reboot_at) >= 0) {
         probe_line("rebooting to apply WIRED_MODE...");
-        sleep_ms(50);
+        data_uart_tx_flush_bounded(40u);
+        log_uart_flush_bounded(40u);
+        sleep_ms(10);
         watchdog_reboot(0, 0, 0);
         while (1) tight_loop_contents();
     }
 }
+
+// ---------------- Core0: 無線1ms tick (CDC前後ダブルtud_taskで1ms遅延を撤去) ----------------
+static void poll_tick(uint32_t now) {
+    /* 先行pump: USBハードウェアFIFOに届いたCDC OUTパケットを即座に処理する。 */
+    usb_wired_pump();
+    core0_fast_service(now);
+    core0_slow_1ms(now);
+    /* 後行pump: 当tickで積んだCDC TX応答(PONG/HELLO_ACK/STATUS)を同tick内で即送出。 */
+    usb_wired_task(now);
+}
 // ---------------- Core0: report同期IMU handoff (main.c所有) ----------------
 // 0x30生成時に呼ぶ。pendingを1回だけ消費し、3スロット+最新値を返す。
 // wired usb_wired.c と無線 bt/hid.c が同じ実装を使う。0x21応答は呼ばない。
-bool bcon_imu_take3(int16_t out3[IMU3_SLOTS][IMU3_AXES],
-                    int16_t out[IMU3_AXES])
+bool __not_in_flash_func(bcon_imu_take3)(int16_t out3[IMU3_SLOTS][IMU3_AXES],
+                                         int16_t out[IMU3_AXES])
 {
     bool ok;
-    uint32_t now = to_ms_since_boot(get_absolute_time());
+    uint32_t now;
+    if (!__atomic_load_n(&g_s.imu_pending.valid, __ATOMIC_ACQUIRE)) {
+        return false;
+    }
+    now = to_ms_since_boot(get_absolute_time());
     mutex_enter_blocking(&g_m);
     {
         uint32_t frames = g_s.imu_pending.frames;
@@ -1572,6 +1707,7 @@ bool bcon_imu_take3(int16_t out3[IMU3_SLOTS][IMU3_AXES],
             s_last_imu_frames = frames;
             s_last_imu_ms = now;
             s_imu_static_latched = false;
+            bcon_imu_streaming = true;
             if (g_s.imu_pending.pending != 0u) {
                 s_imu_pending_since_ms = now;
             }
@@ -1591,6 +1727,7 @@ bool bcon_imu_take3(int16_t out3[IMU3_SLOTS][IMU3_AXES],
         (int32_t)(now - s_last_imu_ms) >= (int32_t)IMU_STATIC_MS) {
         imu3_set_static(&g_s.imu_pending);
         s_imu_static_latched = true;
+        bcon_imu_streaming = false;
     }
     ok = imu3_take(&g_s.imu_pending, out3, out);
     if (ok) {
@@ -1633,13 +1770,25 @@ static uint32_t pm_rd(void)
 
 // 行バッファは静的に置く (Core0専用・非再入。2KBスタック節約、send_status参照)。
 static char s_stats_line[448];
+#if BCON_USB_DIAG
 static char s_stats_uline[256];
+#endif
 static void stats_print(void) {
     char *line = s_stats_line;
     usb_wired_stats_t ws;
-    bcon_shared_t cp;
+    uint32_t ib_drop, frames, crc_err, drop_ev, overruns, kb_frames, iters;
+    uint8_t baud_idx;
+    bool baud_locked;
     mutex_enter_blocking(&g_m);
-    cp = g_s;
+    ib_drop = g_s.ib_drop;
+    frames = g_s.frames;
+    crc_err = g_s.crc_err;
+    drop_ev = g_s.drop_ev;
+    overruns = g_s.overruns;
+    kb_frames = g_s.kb_frames;
+    iters = g_s.iters;
+    baud_idx = g_s.baud_idx;
+    baud_locked = g_s.baud_locked;
     mutex_exit(&g_m);
     usb_wired_get_stats(&ws);
     snprintf(line, sizeof(s_stats_line),
@@ -1660,22 +1809,22 @@ static void stats_print(void) {
              g_vs.result, g_vs.errcode,
              (unsigned long)bcon_usb_rumble_n,
              (unsigned long)bcon_bt_rumble_n,
-             (unsigned long)cp.ib_drop, g_vs.ob_dropped,
-             (unsigned long)cp.frames, (unsigned long)cp.crc_err,
-             (unsigned long)cp.drop_ev, (unsigned long)cp.overruns,
+             (unsigned long)ib_drop, g_vs.ob_dropped,
+             (unsigned long)frames, (unsigned long)crc_err,
+             (unsigned long)drop_ev, (unsigned long)overruns,
               (unsigned long)ws.rx80, (unsigned long)ws.tx81,
               (unsigned long)ws.tx21, (unsigned long)ws.in30,
               (unsigned long)ws.kb_out,
-              (unsigned long)cp.kb_frames,
+              (unsigned long)kb_frames,
               (unsigned long)ws.kb_done,
               (unsigned long)ws.kb_set,
               ws.kb_proto_seen ? (int)ws.kb_proto : -1,
               (unsigned long)ws.kb_drop,
-              (unsigned long)cp.iters, (unsigned long)pm_rd(),
-              (unsigned)cp.baud_idx, cp.baud_locked ? 'L' : 'H');
+              (unsigned long)iters, (unsigned long)pm_rd(),
+              (unsigned)baud_idx, baud_locked ? 'L' : 'H');
     probe_line(line);
-    /* USB dock観測用 (一時計装・Joy PIDの初期化列捕捉)。
-     * 振る舞いは変えない (表示のみ)。 */
+#if BCON_USB_DIAG
+    /* USB dock観測用 (診断ビルド時のみ有効)。 */
     {
         char *uline = s_stats_uline;
         snprintf(uline, sizeof(s_stats_uline),
@@ -1698,6 +1847,7 @@ static void stats_print(void) {
                  ws.short_n);
         probe_line(uline);
     }
+#endif
     if (g_vs.auto_status) {
         // STATUS周期 (auto_status 1Hz): 要求元輸送へ (drain路の投入路タグ優先)。
         // ここでは上書きしない (周期tickがdrainなしで走るとCDC既定へ倒れ、
@@ -1939,11 +2089,44 @@ static void packet_handler(uint8_t packet_type, uint16_t channel,
     }
 }
 
-// 有線起動のCore0 loop (BTstackなし・CYW43なし)。
+// 有線起動のCore0 loop (完全イベント駆動・SRAM常駐・1ms量子化撤廃)。
 // CYW43給電中はSwitch 2ドックがUSB列挙しない実測のため、有線時は
-// 無線一式を上げない。1ms tick＋1秒log。無線への切替は再起動適用。
+// 無線一式を上げない。無線への切替は再起動適用。
+static void __not_in_flash_func(wired_run_loop)(void) {
+    uint32_t ms_base_us = time_us_32();
+    uint32_t now_ms = to_ms_since_boot(get_absolute_time());
+    uint32_t last_ms = now_ms;
+    uint32_t last_log = now_ms;
+    for (;;) {
+        uint32_t now_us = time_us_32();
+        uint32_t du = (uint32_t)(now_us - ms_base_us);
+        if (du >= 1000u) {
+            if (du >= 64000u) {
+                uint32_t add = du / 1000u;
+                ms_base_us += add * 1000u;
+                now_ms += add;
+            } else {
+                do {
+                    ms_base_us += 1000u;
+                    now_ms++;
+                    du -= 1000u;
+                } while (du >= 1000u);
+            }
+        }
+        core0_fast_service(now_ms);
+        usb_wired_task_us(now_us, now_ms);
+        if (now_ms != last_ms) {
+            last_ms = now_ms;
+            core0_slow_1ms(now_ms);
+            if ((uint32_t)(now_ms - last_log) >= 1000u) {
+                last_log = now_ms;
+                stats_print();
+            }
+        }
+    }
+}
+
 static void wired_loop(void) {
-    uint32_t last_ms = 0u, last_log = 0u;
 #if POKECON_INPUT
     printf("ready. feed UART1 GP4/5 %lu baud pokecon lines. log=UART0 115200\n",
            (unsigned long)s_boot_baud);
@@ -1951,24 +2134,9 @@ static void wired_loop(void) {
     printf("ready. feed UART1 GP4/5 %lu baud v3 frames. log=UART0 115200\n",
            (unsigned long)s_boot_baud);
 #endif
+    s_log_async = true;
     watchdog_enable(2000, 1);
-    for (;;) {
-        uint32_t now = to_ms_since_boot(get_absolute_time());
-        if (now == last_ms) {
-            tight_loop_contents();
-            continue;
-        }
-        last_ms = now;
-        poll_tick(now);
-        /* 有線 0x30 格納値 -> v3_player_tick 入力 (無線 probe_* 路の代わり)。
-         * poll_tick は probe_* (無線) を見る共有 tick のため、有線値は
-         * ここで後付けする。queue 分は次 tick の flush で送出される。 */
-        usb_wired_feed_player(&g_vs);
-        if (now - last_log >= 1000u) {
-            last_log = now;
-            stats_print();
-        }
-    }
+    wired_run_loop();
 }
 
 // ---------------- Core0 main ----------------
@@ -2214,6 +2382,7 @@ int main(void) {
 #endif
 
     // 生存WDT 2s (spec §8)。usb tick (1ms) で更新。debug中は停止。
+    s_log_async = true;
     watchdog_enable(2000, 1);
     btstack_run_loop_execute();
 

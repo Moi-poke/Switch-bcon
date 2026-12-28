@@ -16,7 +16,9 @@
 // ==========================================================================
 
 // --- 使う機能 -------------------------------------------------------------
+#ifdef BCON_BT_LOG
 #define ENABLE_LOG_INFO
+#endif
 #define ENABLE_LOG_ERROR
 #define ENABLE_PRINTF_HEXDUMP
 

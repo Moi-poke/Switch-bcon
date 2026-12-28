@@ -1,7 +1,7 @@
 #include <string.h>
 
 #include "hid_pack.h"
-#include "usb_hid.h" /* usb_build_30_report / usb_sub_ctx_t */
+#include "usb_hid.h" /* usb_pack_imu36 */
 
 uint16_t bt_pack_input30(uint8_t out[BT_INPUT30_IMU_LEN], uint8_t timer,
                          const uint8_t btn3[3], const uint8_t sticks6[6],
@@ -9,10 +9,6 @@ uint16_t bt_pack_input30(uint8_t out[BT_INPUT30_IMU_LEN], uint8_t timer,
                          bool imu_valid, const int16_t imu[6],
                          bool imu3_valid, const int16_t imu3[3][6])
 {
-    usb_sub_ctx_t ictx;
-    uint8_t rep[64] = {0};
-
-    memset(out, 0, BT_INPUT30_IMU_LEN);
     out[0] = 0xA1u;
     out[1] = 0x30u;
     out[2] = timer;
@@ -23,18 +19,10 @@ uint16_t bt_pack_input30(uint8_t out[BT_INPUT30_IMU_LEN], uint8_t timer,
     memcpy(&out[7], sticks6, 6u);
     out[13] = 0x08u;
     if (!imu_enabled) {
+        memset(&out[14], 0, BT_INPUT30_IMU_LEN - 14u);
         return BT_INPUT30_BASE_LEN;
     }
-    memset(&ictx, 0, sizeof(ictx));
-    ictx.role = role;
-    ictx.imu_valid = imu_valid;
-    ictx.imu3_valid = imu3_valid;
-    memcpy(ictx.imu, imu, sizeof(ictx.imu));
-    memcpy(ictx.imu3, imu3, sizeof(ictx.imu3));
-    if (usb_build_30_report(&ictx, rep) != 64) {
-        return BT_INPUT30_BASE_LEN; /* IMU部を載せない (呼出側がfallbackログ) */
-    }
-    memcpy(&out[14], &rep[13], 36u);
+    usb_pack_imu36(&out[14], role, imu_valid, imu, imu3_valid, imu3);
     return BT_INPUT30_IMU_LEN;
 }
 

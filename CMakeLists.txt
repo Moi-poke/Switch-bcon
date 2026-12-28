@@ -49,6 +49,10 @@ if(EXISTS ${CMAKE_CURRENT_LIST_DIR}/pico_sdk_import.cmake)
   # JOY_USB_PID_2007: 診断用。role2のUSB PIDを0x2007にしてWebHID等に
   # Joy-Con R として認識させる（既定は全role 0x2009）。
   set(JOY_USB_PID_2007 0 CACHE STRING "role2 USB PID 0x2007 for WebHID tests")
+  set(BCON_USB_DIAG 0 CACHE STRING "Emit UHB USB diagnostic line every 1s (0=off, 1=on)")
+  set(BCON_LTO 0 CACHE STRING "Enable link-time optimization for switch-bcon (0=off, 1=on; GCC15+SDK LTO may fail)")
+  set(USB_WIRED_BINTERVAL 8 CACHE STRING "Wired ProCon HID bInterval ms (8=stock, 4/1=experimental)")
+  set(BCON_PERF_PROBE 0 CACHE STRING "Enable 0x3E->0x2E USB polling telemetry probe (0=off, 1=on)")
   set(IMU_DUMMY_INTERVAL_MS 8 CACHE STRING "Dummy USB report interval ms (ON only)")
   set(IMU_DUMMY_MODE 1 CACHE STRING "Dummy mode (ON only: 0=SINE, 1=STEP)")
   set(IMU_DUMMY_GYRO_AXIS 2 CACHE STRING "Dummy gyro axis 0..2 (ON only)")
@@ -176,7 +180,14 @@ if(EXISTS ${CMAKE_CURRENT_LIST_DIR}/pico_sdk_import.cmake)
     IMU_DUMMY=${IMU_DUMMY}
     JOY_SPI_CAL_ROT=${JOY_SPI_CAL_ROT}
     JOY_USB_PID_2007=${JOY_USB_PID_2007}
+    BCON_USB_DIAG=${BCON_USB_DIAG}
+    USB_WIRED_BINTERVAL=${USB_WIRED_BINTERVAL}
+    BCON_PERF_PROBE=${BCON_PERF_PROBE}
   )
+  if(BCON_LTO)
+    target_compile_options(switch-bcon PRIVATE -flto=auto)
+    target_link_options(switch-bcon PRIVATE -flto=auto)
+  endif()
 
   # Phase 0: ON時のみ実験パラメータとimu_dummy.cを足す。libmはSINE用。
   if(IMU_DUMMY)

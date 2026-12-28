@@ -26,6 +26,7 @@
 /* IMU 0x30 の構成ログは接続ごとに各1回だけ出す (0x40再enableで再ログしない)。 */
 static bool s_imu_report_logged;
 static bool s_imu_fallback_logged;
+static uint32_t s_last_state_sent_ms;
 
 /* ---- 入力状態 ---- */
 uint8_t probe_btn[3];
@@ -142,6 +143,18 @@ void probe_request_send(void)
     }
 }
 
+void probe_notify_input_changed(uint32_t now_ms)
+{
+    if (probe_hid_cid == 0u || !probe_full_mode || probe_imu_enabled ||
+        probe_send_now_wanted) {
+        return;
+    }
+    if ((uint32_t)(now_ms - s_last_state_sent_ms) >= 3u) {
+        hid_device_request_can_send_now_event(probe_hid_cid);
+        probe_send_now_wanted = true;
+    }
+}
+
 uint32_t probe_send_interval_ms(void)
 {
     return bt_input_interval_ms(probe_full_mode, probe_imu_enabled);
@@ -222,6 +235,7 @@ void probe_can_send_now(void)
             s_imu_report_logged = true;
         }
         hid_device_send_interrupt_message(probe_hid_cid, f, len);
+        s_last_state_sent_ms = btstack_run_loop_get_time_ms();
         probe_state_sent++;
     } else {
         uint8_t f[3];

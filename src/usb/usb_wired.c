@@ -7,6 +7,7 @@
 
 #include <string.h>
 
+#include "pico.h"
 #include "pico/time.h"
 #include "tusb.h"
 
@@ -31,13 +32,36 @@ extern uint16_t bcon_lx, bcon_ly, bcon_rx, bcon_ry;
 extern uint8_t bcon_mac[6]; /* 応答順 (main.cで反転済み) */
 extern uint32_t bcon_usb_rumble_n; /* 所有元main.c。USB振動0x10受信累計 */
 extern bool bcon_wired_imu; /* 所有元main.c。有線0x40受信flag (PLAYER_INFO bit0へ) */
+extern bool bcon_imu_streaming; /* 所有元main.c。PCからT_IMU_SAMPLE実受信中のみtrue */
 
-/* timer換算 (5ms刻み)。gyro-mini実機で受理確認 (2026-10-17)。
- * 純正相当 (espp: 4.96ms)。15ms周期でレポート毎 +3。
- * 旧 ms>>5 (32ms刻み) はSwitchがIMUを無視する。 */
-uint8_t usb_wired_timer_now(void)
+/* timer換算 (5ms刻み)。32bit us差分積算で64bit除算を排除しwrap-safeを維持。
+ * 8ms/16ms周期ではwhileが1〜3回回るだけで除算ゼロ。 */
+static uint32_t s_timer_ref_us;
+static uint8_t s_timer_val;
+static bool s_timer_init;
+
+uint8_t __not_in_flash_func(usb_wired_timer_now)(void)
 {
-    return (uint8_t)(to_ms_since_boot(get_absolute_time()) / 5u);
+    uint32_t now_us = time_us_32();
+    if (!s_timer_init) {
+        s_timer_ref_us = now_us;
+        s_timer_val = (uint8_t)(to_ms_since_boot(get_absolute_time()) / 5u);
+        s_timer_init = true;
+        return s_timer_val;
+    }
+    uint32_t delta = (uint32_t)(now_us - s_timer_ref_us);
+    if (delta >= 250000u) {
+        uint32_t steps = delta / 5000u;
+        s_timer_ref_us += steps * 5000u;
+        s_timer_val = (uint8_t)(s_timer_val + steps);
+    } else {
+        while (delta >= 5000u) {
+            delta -= 5000u;
+            s_timer_ref_us += 5000u;
+            s_timer_val++;
+        }
+    }
+    return s_timer_val;
 }
 #define USB_WIRED_REPORT_ID_INPUT 0x30u
 #define USB_WIRED_INPUT_LEN 64u
@@ -51,9 +75,20 @@ uint8_t usb_wired_timer_now(void)
 /* Phase 0 実験: ON時のみ送信周期を上書きする (記述子は変えない)。 */
 #define USB_WIRED_INPUT_INTERVAL_MS ((uint32_t)IMU_DUMMY_INTERVAL_MS)
 #else
-/* 送信周期15ms (gyro-mini実機で受理確認。純正相当: 3試料x5ms)。
- * 旧8msはbInterval写しだったが、IMU受理には15msが必要。 */
-#define USB_WIRED_INPUT_INTERVAL_MS 15u
+#ifndef USB_WIRED_BINTERVAL
+#define USB_WIRED_BINTERVAL 8u
+#endif
+/* 適応型 JIT パッキング定数:
+ * - 通常時 (IMU非ストリーミング): 実測のホスト回収間隔 (s_host_period_us, 1ms量子化)
+ *   からリード時間 (1ms=550us / 2ms=600us / >=3ms=700us) 手前で最新姿勢を装填する。
+ *   bInterval=1 で Switch (実周期8ms) へ繋いだ場合も 3周期後に 7300us 待機へ自動追従し、
+ *   EPバッファ放置遅延を排除する。
+ * - IMU送信中 (0x40=1 かつ T_IMU_SAMPLE受信中): 15ms以上の最小 bInterval 倍数
+ *   (bInt=1->15ms / bInt=4,8->16ms) の 700us 手前で3試料を装填する。 */
+#define USB_WIRED_BASE_PERIOD_US ((uint32_t)(USB_WIRED_BINTERVAL) * 1000u)
+#define USB_WIRED_IMU_PERIOD_MS \
+    ((((15u + (uint32_t)(USB_WIRED_BINTERVAL) - 1u) / (uint32_t)(USB_WIRED_BINTERVAL)) * (uint32_t)(USB_WIRED_BINTERVAL)))
+#define USB_WIRED_JIT_IMU_US ((USB_WIRED_IMU_PERIOD_MS * 1000u) - 700u)
 #endif
 /* 81 01 応答の機種別 type は起動時 role 由来 (ProCon=0x03)。
  * 2wiCC の kUsbDeviceTypeProController で確認した ProCon 値が既定。 */
@@ -63,7 +98,41 @@ static bool handshake_done; /* 80 04 受信で true。80 05・抜線で false �
 static bool wired_inited;
 static bool kick81_done; /* mount毎1回: Joy役の81 01先制通知済み */
 static uint32_t last_input_ms;
+static uint32_t s_in0_done_us;     /* 直近のIF0 IN転送完了時刻 (JIT位相ロック用) */
+static bool s_in0_done_seen;
+static bool s_in0_armed_fast;      /* 現在EPへ装填した転送が通常0x30か */
+static bool s_in0_prev_fast;       /* 直前完了した転送が通常0x30か */
+#if !IMU_DUMMY
+static uint32_t s_host_period_us = USB_WIRED_BASE_PERIOD_US;
+static uint32_t s_adapt_cand_us;
+static uint8_t s_adapt_streak;
+#endif
 static usb_wired_stats_t wired_stats;
+
+static void jit_state_reset(void)
+{
+    s_in0_done_seen = false;
+    s_in0_armed_fast = false;
+    s_in0_prev_fast = false;
+#if !IMU_DUMMY
+    s_host_period_us = USB_WIRED_BASE_PERIOD_US;
+    s_adapt_cand_us = 0u;
+    s_adapt_streak = 0u;
+#endif
+}
+
+#if !IMU_DUMMY
+static inline uint32_t jit_fast_wait_us(uint32_t period_us)
+{
+    if (period_us <= 1000u) {
+        return 450u;
+    }
+    if (period_us <= 2000u) {
+        return period_us - 600u;
+    }
+    return period_us - 700u;
+}
+#endif
 /* キーボードIFの送出キュー。PC側の press→neutral が1ms以内に連続して
  * 届いても、latestのみで潰さず全遷移を順にUSBへ出す。
  * EPがbusyの間はキューに積み、readyになったtickで1件ずつ送る。 */
@@ -99,6 +168,8 @@ void usb_wired_init(void)
     handshake_done = false;
     kick81_done = false;
     last_input_ms = 0u;
+    jit_state_reset();
+    s_timer_init = false;
     kb_queue_reset();
 #if IMU_DUMMY_DIAG
     imu_dummy_reset_state_why(imud_line, sizeof(imud_line), "init");
@@ -124,6 +195,7 @@ void usb_wired_set_enabled(bool en)
     wired_enabled = en;
     if (!en) {
         handshake_done = false;
+        jit_state_reset();
         kb_queue_reset();
 #if IMU_DUMMY_DIAG
         {
@@ -158,6 +230,12 @@ void usb_wired_get_stats(usb_wired_stats_t *st)
         return;
     }
     *st = wired_stats;
+}
+
+void usb_wired_reset_poll_stats(void)
+{
+    wired_stats.in0_dt_min_us = 0u;
+    wired_stats.in0_dt_max_us = 0u;
 }
 
 /* 有線 Input 0x30 は実機配置 (2wiCC ControllerData 互換)。
@@ -230,6 +308,7 @@ static bool pend_resp_valid;
 void usb_wired_reconnect(void)
 {
     handshake_done = false;
+    jit_state_reset();
     kb_queue_reset();
 #if IMU_DUMMY_DIAG
     {
@@ -252,6 +331,7 @@ void usb_wired_disconnect(void)
     /* M7: 切断時はセッション状態を落とす (reconnect と同一初期化)。
      * tud_disconnect では umount が来ないため幽霊 handshake が残る。 */
     handshake_done = false;
+    jit_state_reset();
     kb_queue_reset();
 #if IMU_DUMMY_DIAG
     {
@@ -315,11 +395,36 @@ void usb_wired_keyboard_reset(void)
     kb_queue_reset();
 }
 
-void usb_wired_task(uint32_t now_ms)
+/* 0x30 送信本体を noinline で分離し、非送信イテレーションのスタック確保と
+ * imu3_taken の memset を排除する。 */
+static __attribute__((noinline)) void __not_in_flash_func(send_wired_input_30)(
+    uint32_t now_ms, bool is_fast)
 {
     uint8_t report[USB_WIRED_INPUT_LEN];
-    int16_t imu3_taken[IMU3_SLOTS][IMU3_AXES] = {{0}};
-    bool imu_used = false;
+    int16_t imu3_taken[IMU3_SLOTS][IMU3_AXES];
+    bool imu_used = build_input_report(report, now_ms, imu3_taken);
+    if (tud_hid_report(USB_WIRED_REPORT_ID_INPUT, &report[1],
+                       USB_WIRED_INPUT_PAYLOAD_LEN)) {
+        last_input_ms = now_ms;
+        s_in0_armed_fast = is_fast;
+        wired_stats.in30++;
+#if IMU_DUMMY
+        imu_dummy_on_report_sent(now_ms);
+#endif
+#if IMU_DUMMY_DIAG
+        /* §1診断: 実際に渡したバッファから写す (生成し直さない)。 */
+        memcpy(s_diag_b13, &report[13], sizeof(s_diag_b13));
+        s_diag_timer = report[1];
+        s_diag_has = true;
+#endif
+    } else if (imu_used) {
+        /* 送信失敗で消費したIMUを落とさない。次tickで再送する。 */
+        bcon_imu_requeue3(imu3_taken);
+    }
+}
+
+void __not_in_flash_func(usb_wired_task_us)(uint32_t now_us, uint32_t now_ms)
+{
     tud_task();
 #if IMU_DUMMY
     /* Phase 0: STEP終了の検出はgateより前で行う (hs前のstepを捨てないため)。 */
@@ -382,6 +487,7 @@ void usb_wired_task(uint32_t now_ms)
             tud_hid_report(pend_resp_id, &pend_resp[1],
                            (uint16_t)(sizeof(pend_resp) - 1u))) {
             pend_resp_valid = false;
+            s_in0_armed_fast = false;
             {
                 char ul[24];
                 snprintf(ul, sizeof(ul), "UTX id=%02x", pend_resp_id);
@@ -399,30 +505,39 @@ void usb_wired_task(uint32_t now_ms)
     if (!wired_enabled || !wired_inited || !tud_mounted() || !handshake_done) {
         return;
     }
-    if ((uint32_t)(now_ms - last_input_ms) < USB_WIRED_INPUT_INTERVAL_MS) {
-        return;
-    }
     if (!tud_hid_ready()) {
         return;
     }
-    imu_used = build_input_report(report, now_ms, imu3_taken);
-    if (tud_hid_report(USB_WIRED_REPORT_ID_INPUT, &report[1],
-                       USB_WIRED_INPUT_PAYLOAD_LEN)) {
-        last_input_ms = now_ms;
-        wired_stats.in30++;
 #if IMU_DUMMY
-        imu_dummy_on_report_sent(now_ms);
-#endif
-#if IMU_DUMMY_DIAG
-        /* §1診断: 実際に渡したバッファから写す (生成し直さない)。 */
-        memcpy(s_diag_b13, &report[13], sizeof(s_diag_b13));
-        s_diag_timer = report[1];
-        s_diag_has = true;
-#endif
-    } else if (imu_used) {
-        /* 送信失敗で消費したIMUを落とさない。次tickで再送する。 */
-        bcon_imu_requeue3(imu3_taken);
+    (void)now_us;
+    if ((uint32_t)(now_ms - last_input_ms) < USB_WIRED_INPUT_INTERVAL_MS) {
+        return;
     }
+    send_wired_input_30(now_ms, false);
+#else
+    {
+        bool imu_pace = (bcon_wired_imu && bcon_imu_streaming);
+        if (s_in0_done_seen) {
+            /* tud_task()内でs_in0_done_usが更新されるため、必ずtud_task()後の現在時刻で
+             * 符号付き差分比較する。適応型JITにより、ホスト実周期(PC 1/4/8ms・Switch 8ms)
+             * の直前で最新姿勢を装填する。 */
+            int32_t elapsed_us = (int32_t)(time_us_32() - s_in0_done_us);
+            int32_t jit_us = imu_pace
+                ? (int32_t)USB_WIRED_JIT_IMU_US
+                : (int32_t)jit_fast_wait_us(s_host_period_us);
+            if (elapsed_us < jit_us) {
+                return;
+            }
+        }
+        (void)now_us;
+        send_wired_input_30(now_ms, !imu_pace);
+    }
+#endif
+}
+
+void usb_wired_task(uint32_t now_ms)
+{
+    usb_wired_task_us(time_us_32(), now_ms);
 }
 
 /* OUT EP (80 xx ハンドシェイク) の受口。usb_descriptors.c から分離。
@@ -496,6 +611,7 @@ void tud_hid_set_report_cb(uint8_t instance, uint8_t report_id,
             handshake_done = true;
         } else if (wired_enabled && sub == 0x05u) {
             handshake_done = false;
+            jit_state_reset();
 #if IMU_DUMMY_DIAG
             {
                 char imud_line[128];
@@ -658,13 +774,68 @@ void tud_hid_set_report_cb(uint8_t instance, uint8_t report_id,
     }
 }
 
-/* キーボードIFのIN転送完了。ホストがIF1を実際にポーリングした証拠。
- * 最初の1回だけログへ出し、以降は BCON の kbd= で数える。 */
-void tud_hid_report_complete_cb(uint8_t instance, uint8_t const *report,
-                                uint16_t len)
+/* IN転送完了:
+ * - instance 0 (ProCon): JITパッキング用にホストのポーリング完了時刻を記録。
+ * - instance 1 (Keyboard): ホストがIF1をポーリングした証拠を計数。 */
+void __not_in_flash_func(tud_hid_report_complete_cb)(uint8_t instance,
+                                                     uint8_t const *report,
+                                                     uint16_t len)
 {
     (void)report;
     (void)len;
+    if (instance == 0u) {
+        uint32_t now_us = time_us_32();
+        bool this_fast = s_in0_armed_fast;
+        if (s_in0_done_seen) {
+            uint32_t dt = (uint32_t)(now_us - s_in0_done_us);
+            wired_stats.in0_dt_last_us = dt;
+            if (wired_stats.in0_dt_min_us == 0u || dt < wired_stats.in0_dt_min_us) {
+                wired_stats.in0_dt_min_us = dt;
+            }
+            if (dt > wired_stats.in0_dt_max_us) {
+                wired_stats.in0_dt_max_us = dt;
+            }
+#if !IMU_DUMMY
+            /* 連続する通常0x30完了間隔からホスト実周期(1ms格子)を学習する。
+             * 速くなった場合は即追従、遅くなった場合は3連続一致で確定(一時ストール除外)。 */
+            if (this_fast && s_in0_prev_fast && dt >= 800u && dt <= 17000u) {
+                uint32_t q_us = ((dt + 500u) / 1000u) * 1000u;
+                uint32_t err = (dt >= q_us) ? (dt - q_us) : (q_us - dt);
+                if (err <= 250u) {
+                    if (q_us < USB_WIRED_BASE_PERIOD_US) {
+                        q_us = USB_WIRED_BASE_PERIOD_US;
+                    } else if (q_us > 16000u) {
+                        q_us = 16000u;
+                    }
+                    if (q_us < s_host_period_us) {
+                        s_host_period_us = q_us;
+                        s_adapt_cand_us = 0u;
+                        s_adapt_streak = 0u;
+                    } else if (q_us > s_host_period_us) {
+                        if (q_us == s_adapt_cand_us) {
+                            s_adapt_streak++;
+                            if (s_adapt_streak >= 3u) {
+                                s_host_period_us = q_us;
+                                s_adapt_streak = 0u;
+                            }
+                        } else {
+                            s_adapt_cand_us = q_us;
+                            s_adapt_streak = 1u;
+                        }
+                    } else {
+                        s_adapt_cand_us = 0u;
+                        s_adapt_streak = 0u;
+                    }
+                }
+            }
+#endif
+        }
+        wired_stats.in0_done_n++;
+        s_in0_done_us = now_us;
+        s_in0_done_seen = true;
+        s_in0_prev_fast = this_fast;
+        return;
+    }
     if (instance != USB_WIRED_KB_INSTANCE) {
         return;
     }
@@ -706,6 +877,7 @@ void tud_umount_cb(void)
 {
     wired_stats.unmount++;
     handshake_done = false;
+    jit_state_reset();
 #if IMU_DUMMY_DIAG
     {
         char imud_line[128];

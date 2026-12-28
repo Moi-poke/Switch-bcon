@@ -54,6 +54,10 @@ void usb_pack_controller_data(uint8_t out12[12], const usb_sub_ctx_t *ctx);
 /* 0x30 入力レポート 64B (ID + 12B 状態 + 36B IMU(0) + 15B 埋め)。
  * 成功時 64。IMU 無効時は 0 のまま (2wiCC 通り)。 */
 int usb_build_30_report(const usb_sub_ctx_t *ctx, uint8_t out64[64]);
+/* IMU 36B 部だけを直接詰める (BT 0x30 の二重パック・スタック確保を排除)。 */
+void usb_pack_imu36(uint8_t out36[36], uint8_t role, bool imu_valid,
+                    const int16_t imu[6], bool imu3_valid,
+                    const int16_t imu3[3][6]);
 /* 0x41 (Set IMU sensitivity) の保持値。usb_build_21_reply が受信時に
  * usb_imu_set_sensitivity() を呼び、role2 (Joy-R) の 0x30 IMU出力を
  * 要求レンジへ換算する (±2000dps/±8G 前提の生値)。既定は実機初期値

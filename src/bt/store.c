@@ -169,14 +169,23 @@ bool store_host_load(void)
     return true;
 }
 
+static bool s_color_saved_known;
+static uint8_t s_color_saved[12];
+
 void store_color(void)
 {
     const btstack_tlv_t *tlv = NULL;
     void *ctx = NULL;
+    if (s_color_saved_known && memcmp(s_color_saved, spi_color_6050, 12) == 0) {
+        return; /* unchanged: no flash wear, no BT-active flash risk */
+    }
     if (!get_tlv(&tlv, &ctx)) {
         return;
     }
-    (void)tag_store_safe(tlv, ctx, TAG_COLOR, spi_color_6050, 13);
+    if (tag_store_safe(tlv, ctx, TAG_COLOR, spi_color_6050, 13) == 0) {
+        memcpy(s_color_saved, spi_color_6050, 12);
+        s_color_saved_known = true;
+    }
 }
 
 void store_color_load(void)
@@ -191,6 +200,8 @@ void store_color_load(void)
         return;
     }
     memcpy(spi_color_6050, buf, 12);  /* 13B 目は仕様値のため戻さない */
+    memcpy(s_color_saved, buf, 12);
+    s_color_saved_known = true;
 }
 
 bool store_cap_save(void)

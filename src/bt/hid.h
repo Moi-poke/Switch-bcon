@@ -56,6 +56,8 @@ void probe_report_handler(uint16_t cid, hid_report_type_t report_type,
                           uint8_t *report);
 void probe_hid_reset(void);
 void probe_request_send(void);
+/* 無線BTの入力変化時に即送信要求を出す (IMU無効時のみ、最小3msガード付き)。 */
+void probe_notify_input_changed(uint32_t now_ms);
 void probe_can_send_now(void);
 uint32_t probe_send_interval_ms(void);
 /* 200ms 無通信で中立化する番犬。不正行でも線は生きているため時刻は進める。

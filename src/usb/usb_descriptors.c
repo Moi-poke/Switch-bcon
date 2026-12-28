@@ -262,11 +262,16 @@ enum {
 #define WIRED_CONFIG_TOTAL_LEN \
     (TUD_CONFIG_DESC_LEN + TUD_HID_INOUT_DESC_LEN + TUD_HID_DESC_LEN)
 
+#ifndef USB_WIRED_BINTERVAL
+#define USB_WIRED_BINTERVAL 8u
+#endif
+
 static uint8_t const desc_configuration_hid[] = {
     TUD_CONFIG_DESCRIPTOR(1, ITF_NUM_HID_TOTAL, 0, WIRED_CONFIG_TOTAL_LEN,
                           TUSB_DESC_CONFIG_ATT_REMOTE_WAKEUP, 500),
     TUD_HID_INOUT_DESCRIPTOR(ITF_NUM_HID, 0, HID_ITF_PROTOCOL_NONE,
-                             sizeof(desc_hid_report), 0x01, 0x80 | 0x01, 64, 8),
+                             sizeof(desc_hid_report), 0x01, 0x80 | 0x01, 64,
+                             USB_WIRED_BINTERVAL),
     TUD_HID_DESCRIPTOR(ITF_NUM_KB, 0, HID_ITF_PROTOCOL_NONE,
                        sizeof(desc_kb_report), 0x82, 8, 8),
 };

@@ -23,6 +23,8 @@ extern "C" {
 /* CDC 受信を汲む (最大 64B/tick)。未接続・無データ時は *rx_n=0。 */
 /* rx_out は 64B 以上、rx_n は必須。いずれか NULL なら何もしない。 */
 void usb_cdc_task_poll(uint8_t *rx_out, int *rx_n);
+/* CDC 受信を最大 max_len バイト一括で汲む (バースト耐性用)。 */
+uint32_t usb_cdc_read_bytes(uint8_t *rx_out, uint32_t max_len);
 /* USB profile選択 (起動時1回・tud_init前に呼ぶ。reboot適用)。
  * wired=trueでHID-only、falseでCDC-only。記述子cbが参照する。 */
 void usb_cdc_set_profile(bool wired);

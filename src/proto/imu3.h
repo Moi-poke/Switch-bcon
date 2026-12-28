@@ -37,12 +37,13 @@ extern "C" {
 #define IMU3_PENDING_MAX 6
 
 typedef struct {
-    int16_t buf[IMU3_PENDING_MAX][IMU3_AXES]; /* oldest first */
-    int64_t old_sum[IMU3_AXES];               /* folded samples older than buf */
+    int16_t buf[IMU3_PENDING_MAX][IMU3_AXES]; /* ring buffer (oldest at head) */
+    int32_t old_gyro_sum[3];                  /* folded gyro samples older than buf */
     int16_t latest[IMU3_AXES];                /* newest accepted sample */
     uint32_t frames;                          /* accepted sample count */
     uint32_t pending;                         /* samples since last take */
     uint32_t clipped;                         /* axes truncated by int16 saturation */
+    uint8_t head;                             /* ring start index (0..MAX-1) */
     uint8_t n;                                /* valid rows in buf (0..MAX) */
     bool valid;                               /* at least one sample ever */
 } imu3_pending_t;

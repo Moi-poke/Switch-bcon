@@ -2,7 +2,16 @@
 #include "protocol.h"
 #include <string.h>
 
-static const uint8_t CRC8_TABLE[256] = {
+#ifdef PICO_ON_DEVICE
+#include "pico.h"
+#define BCON_SRAM_DATA __not_in_flash("bcon_proto")
+#define BCON_SRAM_FN(fn) __not_in_flash_func(fn)
+#else
+#define BCON_SRAM_DATA
+#define BCON_SRAM_FN(fn) fn
+#endif
+
+static const uint8_t BCON_SRAM_DATA CRC8_TABLE[256] = {
     0x00, 0x07, 0x0E, 0x09, 0x1C, 0x1B, 0x12, 0x15, 0x38, 0x3F, 0x36, 0x31, 0x24, 0x23, 0x2A, 0x2D,
     0x70, 0x77, 0x7E, 0x79, 0x6C, 0x6B, 0x62, 0x65, 0x48, 0x4F, 0x46, 0x41, 0x54, 0x53, 0x5A, 0x5D,
     0xE0, 0xE7, 0xEE, 0xE9, 0xFC, 0xFB, 0xF2, 0xF5, 0xD8, 0xDF, 0xD6, 0xD1, 0xC4, 0xC3, 0xCA, 0xCD,
@@ -21,7 +30,7 @@ static const uint8_t CRC8_TABLE[256] = {
     0xDE, 0xD9, 0xD0, 0xD7, 0xC2, 0xC5, 0xCC, 0xCB, 0xE6, 0xE1, 0xE8, 0xEF, 0xFA, 0xFD, 0xF4, 0xF3,
 };
 
-uint8_t crc8(const uint8_t *data, size_t len) {
+uint8_t BCON_SRAM_FN(crc8)(const uint8_t *data, size_t len) {
     uint8_t crc = 0x00;
     for (size_t i = 0; i < len; i++)
         crc = CRC8_TABLE[crc ^ data[i]];
@@ -83,15 +92,26 @@ static inline void note_err(parser_t *p, uint8_t code) {
     p->stats->errcode = code;
 }
 
-static void parser_run(parser_t *p) {
-    for (;;) {
-        uint16_t i = 0;
-        while (i < p->len && p->acc[i] != PROTO_SYNC) i++;
-        if (i > 0) acc_drop(p, i);
-        if (p->len < 3) return;
+static void BCON_SRAM_FN(parser_run)(parser_t *p) {
+    uint16_t pos = 0;
+    uint16_t end = p->len;
+    const uint8_t *acc = p->acc;
 
-        uint8_t type = p->acc[1];
-        uint8_t plen = p->acc[2];
+    while (pos < end) {
+        if (acc[pos] != PROTO_SYNC) {
+            const uint8_t *hit = (const uint8_t *)memchr(&acc[pos], PROTO_SYNC,
+                                                         (size_t)(end - pos));
+            if (hit == NULL) {
+                pos = end;
+                break;
+            }
+            pos = (uint16_t)(hit - acc);
+        }
+        uint16_t rem = (uint16_t)(end - pos);
+        if (rem < 3u) break;
+
+        uint8_t type = acc[pos + 1u];
+        uint8_t plen = acc[pos + 2u];
 
         int exp = proto_expected_len(type);
         bool len_bad;
@@ -103,25 +123,25 @@ static void parser_run(parser_t *p) {
         }
         if (len_bad) {
             note_err(p, ERR_BAD_LEN);
-            acc_drop(p, 1);
+            pos++;
             continue;
         }
 
-        uint16_t total = (uint16_t)plen + 5;
-        if (p->len < total) return;
+        uint16_t total = (uint16_t)plen + 5u;
+        if (rem < total) break;
 
-        uint8_t rx_crc = p->acc[total - 1];
-        uint8_t calc   = crc8(&p->acc[1], (size_t)(plen + 3));
+        uint8_t rx_crc = acc[pos + total - 1u];
+        uint8_t calc   = crc8(&acc[pos + 1u], (size_t)(plen + 3u));
         if (calc != rx_crc) {
             note_err(p, ERR_BAD_CRC);
-            acc_drop(p, 1);
+            pos++;
             continue;
         }
 
-        uint8_t seq = p->acc[3 + plen];
+        uint8_t seq = acc[pos + 3u + plen];
         if (p->stats) {
             if (p->stats->have_seq) {
-                uint8_t expect = (uint8_t)(p->stats->last_seq + 1);
+                uint8_t expect = (uint8_t)(p->stats->last_seq + 1u);
                 if (seq != expect) {
                     sat_inc16(&p->stats->err_drop);
                     p->stats->errcode = ERR_SEQ_GAP;
@@ -132,9 +152,22 @@ static void parser_run(parser_t *p) {
             p->stats->last_seq = seq;
             p->stats->have_seq = true;
         }
-        if (p->cb) p->cb(type, &p->acc[3], plen, seq, p->user);
+        if (p->cb) {
+            p->cb(type, &acc[pos + 3u], plen, seq, p->user);
+            /* Guard if callback reinitialized parser. */
+            if (p->len != end) {
+                return;
+            }
+        }
+        pos = (uint16_t)(pos + total);
+    }
 
-        acc_drop(p, total);
+    if (pos == end) {
+        p->len = 0;
+    } else if (pos > 0) {
+        uint16_t left = (uint16_t)(end - pos);
+        memmove(p->acc, p->acc + pos, left);
+        p->len = left;
     }
 }
 
@@ -146,7 +179,7 @@ void link_stats_seq_resync(link_stats_t *s) {
     if (s->errcode == ERR_SEQ_GAP) s->errcode = ERR_OK;
 }
 
-void parser_feed(parser_t *p, uint8_t byte) {
+void BCON_SRAM_FN(parser_feed)(parser_t *p, uint8_t byte) {
     if (p->len >= PROTO_ACC_SIZE) {
         note_err(p, ERR_OVERFLOW);
         acc_drop(p, 1);
@@ -155,19 +188,36 @@ void parser_feed(parser_t *p, uint8_t byte) {
     parser_run(p);
 }
 
-void parser_feed_buf(parser_t *p, const uint8_t *data, size_t n) {
-    for (size_t i = 0; i < n; i++) parser_feed(p, data[i]);
+void BCON_SRAM_FN(parser_feed_buf)(parser_t *p, const uint8_t *data, size_t n) {
+    size_t off = 0;
+    while (off < n) {
+        uint16_t space = (uint16_t)(PROTO_ACC_SIZE - p->len);
+        if (space == 0u) {
+            note_err(p, ERR_OVERFLOW);
+            acc_drop(p, 1);
+            space = (uint16_t)(PROTO_ACC_SIZE - p->len);
+        }
+        size_t take = n - off;
+        if (take > (size_t)space) {
+            take = (size_t)space;
+        }
+        memcpy(&p->acc[p->len], &data[off], take);
+        p->len = (uint16_t)(p->len + take);
+        off += take;
+        parser_run(p);
+    }
 }
 
-size_t frame_build(uint8_t *out, uint8_t type, const uint8_t *payload,
+size_t BCON_SRAM_FN(frame_build)(uint8_t *out, uint8_t type, const uint8_t *payload,
                    uint8_t len, uint8_t seq) {
     if (len > PROTO_MAX_PAYLOAD) return 0;
-    size_t i = 0;
-    out[i++] = PROTO_SYNC;
-    out[i++] = type;
-    out[i++] = len;
-    for (uint8_t k = 0; k < len; k++) out[i++] = payload[k];
-    out[i++] = seq;
-    out[i] = crc8(&out[1], (size_t)(len + 3));
-    return (size_t)(len + 5);
+    out[0] = PROTO_SYNC;
+    out[1] = type;
+    out[2] = len;
+    if (len > 0 && payload != NULL) {
+        memcpy(&out[3], payload, len);
+    }
+    out[3 + len] = seq;
+    out[4 + len] = crc8(&out[1], (size_t)(len + 3u));
+    return (size_t)(len + 5u);
 }
