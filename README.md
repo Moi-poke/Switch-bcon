@@ -176,7 +176,7 @@ $ninja = Join-Path $env:USERPROFILE '.pico-sdk/ninja/v1.13.2/ninja.exe'
 
 Visual Studio Build Tools 環境が必要です。`vcvars64.bat` を実行したコマンドプロンプト上で実行してください。
 
-現在のホスト試験は 17 本です（`imu_dummy` は `-DIMU_DUMMY=ON` の任意）。
+現在のホスト試験は 18 本です（`imu_dummy` は `-DIMU_DUMMY=ON` の任意）。
 
 詳細は以下を参照してください。
 
